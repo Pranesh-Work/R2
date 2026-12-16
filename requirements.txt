@@ -1,0 +1,1 @@
+# No Python dependencies. R2 firmware is built with ESP-IDF.
