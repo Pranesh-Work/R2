@@ -2,7 +2,8 @@
 
 This component captures mono audio from an INMP441 I2S MEMS microphone using
 the ESP-IDF v5.5.4 standard I2S driver. It does not initialize or use the
-shared I2C bus and is not yet integrated into the R2 application.
+shared I2C bus. The R2 application integrates it with the ESP-SR AFE through
+one microphone-reader task.
 
 ## Microphone and wiring
 
@@ -18,8 +19,8 @@ Power it from 3.3 V only and connect its ground to the ESP32-S3 ground.
 | SD / DOUT | GPIO 6 |
 | L/R | GND (left channel) |
 
-GPIOs 4, 5, and 6 are reserved for this microphone by this component. It does
-not alter any existing R2 pin assignments.
+GPIOs 4, 5, and 6 are used by this microphone component. It does not alter any
+other R2 pin assignments.
 
 ## I2S configuration
 
@@ -40,10 +41,10 @@ extracts bits 31:8, then explicitly sign-extends bit 23 into an `int32_t`.
 Returned samples range from -8,388,608 to 8,388,607.
 
 The software configuration follows the INMP441 I2S format and ESP-IDF's
-standard-mode alignment behavior. Confirm the actual bit alignment on the
-connected microphone using captured sample values before relying on calibrated
-levels; wiring, clock polarity, or a different microphone module can affect
-hardware observations.
+standard-mode alignment behavior. The decoder extracts bits 31:8 and
+sign-extends the 24-bit value. WakeNet detection has been observed on the
+connected microphone, but the bit alignment has not been independently
+measured. Do not treat the conversion as a calibrated audio-level reference.
 
 ## Public API
 
@@ -70,7 +71,8 @@ esp_err_t audio_input_deinit(void);
 samples in `samples_read`. It returns `ESP_ERR_INVALID_STATE` if called before
 initialization or after deinitialization.
 
-`audio_input_get_level()` accepts signed 24-bit PCM returned by
+`audio_input_get_level()` remains available for applications or tests that
+need to measure signed 24-bit PCM returned by
 `audio_input_read()`. Both output fields are linear, normalized amplitudes:
 
 - RMS: `sqrt(sum(sample_normalized * sample_normalized) / sample_count)`
@@ -84,10 +86,17 @@ or samples outside the signed 24-bit range.
 `audio_input_deinit()` disables the I2S channel and releases it. Calling it
 when already deinitialized succeeds.
 
-## Example use
+## Integration and example use
 
-The component is intentionally not called from `main.c` yet. A standalone
-component test can capture a short block and inspect its levels:
+In the R2 application, the audio task in `main/main.c` is the only caller of
+`audio_input_read()`. It forwards each captured block to
+`voice_recognition_process_samples()`; the AFE does not open or read another
+I2S channel. Periodic RMS/peak output is currently disabled, although the
+level-calculation API remains available.
+
+For an isolated component test, a test application may capture a short block
+and inspect its levels. Do not run this reader concurrently with the R2
+application:
 
 ```c
 int32_t samples[512];
@@ -106,6 +115,6 @@ if (samples_read > 0) {
 ESP_ERROR_CHECK(audio_input_deinit());
 ```
 
-This component provides raw capture and level measurement only. Wake-word
-detection, speech recognition, and command-to-expression behavior are out of
-scope for this milestone.
+This component provides I2S capture and level calculation only. Wake-word
+detection is implemented separately by `components/voice_recognition/`;
+MultiNet commands and command-to-expression behavior are not implemented.

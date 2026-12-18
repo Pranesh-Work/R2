@@ -13,6 +13,8 @@ ESP-SR, and feeds complete frames to the Audio Front-End (AFE).
 - Uses the configured WebRTC voice-activity detector and leaves AEC disabled.
 - Reports WakeNet events through a FreeRTOS queue for the application context.
 - Logs WakeNet events without periodic AFE or microphone telemetry.
+- Leaves periodic microphone level, AFE/VAD frame, and task-stack telemetry
+  disabled; startup and error logs remain enabled.
 - Does not initialize or run MultiNet.
 - Does not create or read an I2S channel. The existing microphone task remains
   the only I2S reader.
@@ -53,6 +55,9 @@ size, queried from `get_feed_chunksize()`, is complete.
 The AFE fetch task queues the one-based WakeNet model and wake-word indices.
 The application receives these events with `voice_recognition_get_wake_event()`;
 display and other application behavior remain outside the fetch task.
+The current hardware test log has reported model index 1 and word index 1 as
+"Hi, ESP". This records the observed test result, not a guarantee of detection
+in every environment.
 
 The component requires the caller to stop feeding samples before
 `voice_recognition_deinit()` is called.

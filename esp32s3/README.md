@@ -1,92 +1,76 @@
 # ESP32-S3 firmware
 
-This project contains the R2 main-controller firmware, excluding camera capture.
-It coordinates the robot modules and will receive camera data from the ESP32-CAM
-through `components/communication/uart_link/`.
+Main-controller firmware for the ESP32-S3 DevKitC-1 N16R8. It is built with
+ESP-IDF v5.5.4 and uses 16 MB flash plus 8 MB Octal PSRAM. ESP-SR 2.6.2 is
+pinned through the Component Manager manifest and lockfile.
 
-## OLED expressions and animation test
+## Implemented features
 
-The SH1106 128x64 OLED uses:
+- SH1106 128x64 OLED expressions and blink animations.
+- TTP223 touch input on GPIO 10.
+- BMI323 accelerometer/gyroscope used for shake detection.
+- INMP441 microphone capture and ESP-SR AFE/WakeNet processing.
+- WakeNet model `wn10_hiesp`, which recognizes the temporary phrase
+  "Hi, ESP". Detection events are logged by the AFE task and handled in the
+  application loop.
 
-| Setting | Value |
-| --- | --- |
-| I2C controller | I2C0 |
-| I2C address | `0x3C` (7-bit) |
-| I2C frequency | 100 kHz |
-| SDA | GPIO 8 |
-| SCL | GPIO 9 |
+The final wake phrase "Hey R2" is not in the current built-in model and has
+not been replaced or implemented. MultiNet is included in the model package
+but is not initialized; fixed command recognition is not active. ToF, audio
+output, motor control, and camera communication are not integrated into this
+application.
 
-The TTP223 touch module connects to 3V3 and GND, with SIG/OUT on GPIO 10. Its
-output is configured as active-high, the usual TTP223 default. If the module's
-polarity has been changed, set `TTP223_ACTIVE_LEVEL` in
-`components/touch/touch.c` to `0`.
+## Hardware connections
 
-Build the standalone ESP32-S3 project from this directory with ESP-IDF v5.5.4:
+| Device | Signal | ESP32-S3 GPIO / setting |
+| --- | --- | --- |
+| Shared I2C | SDA | GPIO 8 |
+| Shared I2C | SCL | GPIO 9 |
+| TTP223 | SIG/OUT | GPIO 10, active high |
+| INMP441 | SCK/BCLK | GPIO 4 |
+| INMP441 | WS/LRCLK | GPIO 5 |
+| INMP441 | SD/DOUT | GPIO 6 |
+| INMP441 | L/R | GND (left channel) |
+| SH1106 | I2C address | `0x3C` (7-bit), 100 kHz |
+
+Power the microphone and display according to their module specifications,
+share ground with the ESP32-S3, and use suitable external I2C pull-ups.
+
+## Runtime behavior
+
+The application initializes the shared I2C bus, BMI323, display, touch input,
+microphone, and voice-recognition component. The microphone capture task is
+the only reader of the I2S channel. It sends its captured samples to the AFE;
+the AFE fetch task sends WakeNet events to the main application loop. The
+application reports the `wn10_hiesp` event as "Hi, ESP".
+
+The INMP441 uses 16 kHz, mono, 32-bit I2S slots containing signed 24-bit
+samples. The audio-input component converts the existing signed samples to
+PCM16 for the AFE and accumulates samples using the runtime AFE feed chunk
+size. The assumed sample alignment has not been independently measured.
+
+Standard blinking runs for 15 seconds, followed by speed blinking for
+10 seconds, repeating. A touch starts a three-second blush followed by the
+next emotion for five seconds. The emotion sequence is happy, sad, angry,
+sleepy, and surprised. Shake detection uses the acceleration delta and gyro
+thresholds in `main/main.c`; a detected shake starts a 3.5-second dizzy
+animation, with a two-second cooldown.
+
+Periodic microphone RMS/peak, AFE/VAD frame, task-stack, and numeric IMU
+telemetry are disabled. Startup and error logs, interaction/animation event
+logs, and WakeNet detection logs remain enabled.
+
+## Build, flash, and monitor
+
+Activate ESP-IDF v5.5.4, then run these commands from this directory:
 
 ```bash
 idf.py set-target esp32s3
 idf.py build
-idf.py -p <PORT> flash monitor
+idf.py -p /dev/ttyACM0 flash monitor
 ```
 
-Replace `<PORT>` with the confirmed serial device, for example `/dev/ttyACM0`.
-The firmware initializes the shared I2C bus before probing the OLED and
-initializing the BMI323 and SH1106. BMI323 accelerometer and gyroscope readings
-are used for shake detection and logged every 500 ms. While idle, the display
-starts with random normal blinking for 15 seconds, then random speed blinking
-for 10 seconds, repeating that cycle. Two consecutive samples with acceleration
-delta at least 2.0 g or gyro magnitude at least 2000 dps trigger a 3.5-second
-dizzy animation; shake reactions have a 2-second cooldown before another can
-start.
-A touch on GPIO 10 starts the fluttering blush animation for three seconds,
-then shows the next emotion for five seconds. A touch during that emotion
-immediately starts another blush sequence; touches during blush are ignored.
-The other expressions are sad, angry, sleepy, and surprised, using the falling
-tear, steam puff, floating Z, and shock-shake animations. After surprised, the
-sequence returns to happy. `display_set_emotion()` selects an expression,
-`display_set_standard_blink_mode()` selects normal or speed blinking, and
-`display_update()` advances animations and should be called regularly by the
-application. The checkerboard remains available through
-`display_show_test_pattern()` for connection diagnostics.
-Shake sensitivity can be tuned using the thresholds in `main/main.c`.
-
-Blink animation targets 40 ms frame steps, but full-frame I2C transfers at
-100 kHz can limit the actual refresh rate.
-
-The serial log reports each expression change and detected touch. An I2C probe,
-display write, or touch GPIO configuration failure is reported rather than
-silently ignored.
-
-The ESP-IDF driver's internal pull-ups are enabled as a weak fallback; proper
-external pull-ups are preferred. Confirm OLED supply voltage and common ground
-before powering the display. This test does not imply other R2 hardware is
-connected or tested.
-
-## INMP441 microphone input
-
-The INMP441 digital MEMS microphone is supported through the
-`components/audio_input/` component using the ESP-IDF v5.5.4 standard I2S
-driver.
-
-| INMP441 pin | ESP32-S3 connection |
-| --- | --- |
-| VDD | 3.3 V |
-| GND | GND |
-| SCK / BCLK | GPIO 4 |
-| WS / LRCLK | GPIO 5 |
-| SD / DOUT | GPIO 6 |
-| L/R | GND (left channel) |
-
-The microphone uses I2S0 in Philips standard mode, with a 16 kHz sample rate,
-32-bit slots, and mono left-channel capture. The microphone provides signed
-24-bit audio samples.
-
-The component provides initialization, audio reading, RMS and peak level
-calculation, and deinitialization APIs. It does not use the shared I2C bus.
-
-**Current status:** The main application sends the microphone's signed 24-bit
-samples through `components/voice_recognition/` to the ESP-SR AFE as PCM16.
-This checkpoint uses WebRTC VAD. WakeNet detection and MultiNet command
-recognition are not active yet; `wn10_hiesp` and `mn7_en` are selected for
-later checkpoints. Hardware sample alignment and AFE processing still need
-validation on the connected board.
+Replace `/dev/ttyACM0` if the board uses another port. The custom partition
+table in `partitions.csv` contains a 4 MiB factory application and a 6 MiB
+`model` data partition. `sdkconfig.defaults` selects 16 MB flash, Octal PSRAM,
+`wn10_hiesp`, and MN7 model assets; the firmware only activates WakeNet.
