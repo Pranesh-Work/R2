@@ -1,1 +1,3 @@
-# No Python dependencies. R2 firmware is built with ESP-IDF.
+# No Python package requirements for this repository.
+# Firmware and ESP-SR dependencies are managed by ESP-IDF Component Manager;
+# see esp32s3/main/idf_component.yml and esp32s3/dependencies.lock.
