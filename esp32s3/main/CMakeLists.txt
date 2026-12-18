@@ -1,5 +1,5 @@
 idf_component_register(
     SRCS "main.c"
     INCLUDE_DIRS "."
-    REQUIRES display touch i2c_bus imu
+    REQUIRES display touch i2c_bus imu audio_input voice_recognition
 )

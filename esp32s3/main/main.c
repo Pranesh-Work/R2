@@ -1,7 +1,9 @@
 #include "display.h"
+#include "audio_input.h"
 #include "i2c_bus.h"
 #include "imu.h"
 #include "touch.h"
+#include "voice_recognition.h"
 
 #include <math.h>
 #include <stdbool.h>
@@ -9,6 +11,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -20,7 +23,10 @@
 #define NORMAL_BLINK_DURATION_MS      15000U
 #define SPEED_BLINK_DURATION_MS       10000U
 #define MAIN_LOOP_DELAY_MS               20U
-#define IMU_LOG_INTERVAL_MS             500U
+#define AUDIO_INPUT_READ_SAMPLES        512U
+#define AUDIO_INPUT_READ_TIMEOUT_MS    1000U
+#define AUDIO_INPUT_TASK_STACK_SIZE    8192U
+#define AUDIO_INPUT_TASK_PRIORITY         4U
 
 /* Tune these if R2 reacts too easily or not easily enough. */
 #define SHAKE_ACCEL_DELTA_THRESHOLD_G   2.00f
@@ -28,6 +34,23 @@
 #define SHAKE_REQUIRED_HITS                2U
 
 static const char *TAG = "r2_main";
+static bool s_voice_recognition_ready;
+
+static void log_psram_heap(void)
+{
+    const uint32_t psram_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    const size_t total_bytes = heap_caps_get_total_size(psram_caps);
+    const size_t free_bytes = heap_caps_get_free_size(psram_caps);
+    const size_t largest_block = heap_caps_get_largest_free_block(psram_caps);
+
+    ESP_LOGI("R2_PSRAM", "PSRAM available: %s",
+             (total_bytes > 0U) ? "yes" : "no");
+    ESP_LOGI("R2_PSRAM",
+             "Heap total: %u bytes, free: %u bytes, largest free block: %u bytes",
+             (unsigned)total_bytes,
+             (unsigned)free_bytes,
+             (unsigned)largest_block);
+}
 
 static const display_emotion_t s_emotion_sequence[] = {
     DISPLAY_EMOTION_HAPPY,
@@ -112,17 +135,113 @@ static bool shake_detected(const imu_data_t *current,
     return false;
 }
 
-static void log_imu_data(const imu_data_t *imu_data)
+static void audio_input_task(void *parameter)
 {
-    ESP_LOGI("R2_IMU",
-             "ACC [g] X: %.3f Y: %.3f Z: %.3f | "
-             "GYR [dps] X: %.2f Y: %.2f Z: %.2f",
-             (double)imu_data->acceleration_g.x,
-             (double)imu_data->acceleration_g.y,
-             (double)imu_data->acceleration_g.z,
-             (double)imu_data->angular_velocity_dps.x,
-             (double)imu_data->angular_velocity_dps.y,
-             (double)imu_data->angular_velocity_dps.z);
+    (void)parameter;
+
+    int32_t samples[AUDIO_INPUT_READ_SAMPLES];
+
+    for (;;) {
+        size_t samples_read = 0;
+        esp_err_t err = audio_input_read(samples,
+                                         AUDIO_INPUT_READ_SAMPLES,
+                                         &samples_read,
+                                         AUDIO_INPUT_READ_TIMEOUT_MS);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Microphone read failed: %s",
+                     esp_err_to_name(err));
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        if (samples_read == 0U) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+            continue;
+        }
+
+        if (s_voice_recognition_ready) {
+            err = voice_recognition_process_samples(samples, samples_read);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "AFE input failed: %s", esp_err_to_name(err));
+            }
+        }
+    }
+}
+
+static void start_audio_input(void)
+{
+    esp_err_t err = audio_input_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Microphone initialization failed; continuing without it: %s",
+                 esp_err_to_name(err));
+        return;
+    }
+
+    err = voice_recognition_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG,
+                 "ESP-SR AFE initialization failed; continuing with raw audio: %s",
+                 esp_err_to_name(err));
+    } else {
+        s_voice_recognition_ready = true;
+    }
+
+    BaseType_t task_result = xTaskCreate(audio_input_task,
+                                         "audio_input",
+                                         AUDIO_INPUT_TASK_STACK_SIZE,
+                                         NULL,
+                                         AUDIO_INPUT_TASK_PRIORITY,
+                                         NULL);
+    if (task_result != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create microphone capture task");
+        if (s_voice_recognition_ready) {
+            err = voice_recognition_deinit();
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to release ESP-SR AFE: %s",
+                         esp_err_to_name(err));
+            }
+            s_voice_recognition_ready = false;
+        }
+        err = audio_input_deinit();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to release microphone I2S channel: %s",
+                     esp_err_to_name(err));
+        }
+    }
+}
+
+static void handle_wake_events(void)
+{
+    if (!s_voice_recognition_ready) {
+        return;
+    }
+
+    voice_wake_event_t event;
+    esp_err_t err;
+    do {
+        err = voice_recognition_get_wake_event(&event, 0U);
+        if (err == ESP_OK) {
+            if (event.wakenet_model_index == 1 &&
+                event.wake_word_index == 1) {
+                ESP_LOGI(TAG,
+                         "Wake word detected: Hi, ESP "
+                         "(model %d, word %d)",
+                         event.wakenet_model_index,
+                         event.wake_word_index);
+            } else {
+                ESP_LOGW(TAG,
+                         "WakeNet event has unknown indices: "
+                         "model %d, word %d",
+                         event.wakenet_model_index,
+                         event.wake_word_index);
+            }
+        }
+    } while (err == ESP_OK);
+
+    if (err != ESP_ERR_TIMEOUT) {
+        ESP_LOGW(TAG, "Failed to receive WakeNet event: %s",
+                 esp_err_to_name(err));
+    }
 }
 
 void app_main(void)
@@ -146,19 +265,19 @@ void app_main(void)
     TickType_t now;
     TickType_t state_started_tick = 0;
     TickType_t standard_mode_started_tick = 0;
-    TickType_t last_imu_log_tick = 0;
     TickType_t last_shake_tick = 0;
 
     ESP_LOGI(TAG, "Starting R2 touch, emotion and shake reaction system");
+    log_psram_heap();
 
     ESP_ERROR_CHECK(i2c_bus_init());
     ESP_LOGI(TAG, "Initializing BMI323 IMU");
     ESP_ERROR_CHECK(imu_init());
     ESP_ERROR_CHECK(display_init());
     ESP_ERROR_CHECK(touch_init());
+    start_audio_input();
 
     now = xTaskGetTickCount();
-    last_imu_log_tick = now;
     enter_standard_mode(now, &speed_mode_active,
                         &standard_mode_started_tick);
 
@@ -166,6 +285,8 @@ void app_main(void)
         bool is_touched = false;
         bool imu_sample_valid = false;
         now = xTaskGetTickCount();
+
+        handle_wake_events();
 
         ESP_ERROR_CHECK(touch_read(&is_touched));
 
@@ -275,13 +396,6 @@ void app_main(void)
 
                 ESP_LOGI(TAG, "Switching to normal blinking for 15 seconds");
             }
-        }
-
-        if (imu_sample_valid &&
-            (now - last_imu_log_tick) >=
-                pdMS_TO_TICKS(IMU_LOG_INTERVAL_MS)) {
-            last_imu_log_tick = now;
-            log_imu_data(&imu_data);
         }
 
         ESP_ERROR_CHECK(display_update());

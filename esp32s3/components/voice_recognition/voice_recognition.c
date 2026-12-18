@@ -1,0 +1,365 @@
+#include "voice_recognition.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "esp_afe_config.h"
+#include "esp_afe_sr_iface.h"
+#include "esp_afe_sr_models.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "model_path.h"
+#include "esp_wn_iface.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#define AFE_MODEL_PARTITION_LABEL       "model"
+#define AFE_SAMPLE_RATE_HZ              16000
+#define WAKE_EVENT_QUEUE_LENGTH              4U
+#define AFE_FETCH_TIMEOUT_MS              100U
+#define AFE_FETCH_WARNING_INTERVAL_MS      500U
+#define AFE_FETCH_TASK_STACK_SIZE        4096U
+#define AFE_FETCH_TASK_PRIORITY             4U
+
+#define INMP441_SAMPLE_MIN             (-8388608)
+#define INMP441_SAMPLE_MAX               8388607
+
+static const char *TAG = "voice_afe";
+
+static char s_wakenet_model_name[] = "wn10_hiesp";
+
+static srmodel_list_t *s_models;
+static const esp_afe_sr_iface_t *s_afe_handle;
+static esp_afe_sr_data_t *s_afe_data;
+static int16_t *s_feed_frame;
+static size_t s_feed_frame_samples;
+static size_t s_feed_samples_filled;
+static TaskHandle_t s_fetch_task;
+static SemaphoreHandle_t s_fetch_stopped;
+static QueueHandle_t s_wake_event_queue;
+static volatile bool s_stop_fetch;
+static bool s_initialized;
+
+static void release_resources(void)
+{
+    if (s_afe_data != NULL && s_afe_handle != NULL) {
+        s_afe_handle->destroy(s_afe_data);
+        s_afe_data = NULL;
+    }
+
+    s_afe_handle = NULL;
+
+    if (s_models != NULL) {
+        esp_srmodel_deinit(s_models);
+        s_models = NULL;
+    }
+
+    free(s_feed_frame);
+    s_feed_frame = NULL;
+    s_feed_frame_samples = 0U;
+    s_feed_samples_filled = 0U;
+
+    if (s_fetch_stopped != NULL) {
+        vSemaphoreDelete(s_fetch_stopped);
+        s_fetch_stopped = NULL;
+    }
+
+    if (s_wake_event_queue != NULL) {
+        vQueueDelete(s_wake_event_queue);
+        s_wake_event_queue = NULL;
+    }
+
+    s_fetch_task = NULL;
+    s_stop_fetch = false;
+    s_initialized = false;
+}
+
+static void afe_fetch_task(void *parameter)
+{
+    (void)parameter;
+
+    bool wake_detection_reported = false;
+    TickType_t last_fetch_warning_tick = 0;
+
+    while (!s_stop_fetch) {
+        afe_fetch_result_t *result = s_afe_handle->fetch_with_delay(
+            s_afe_data,
+            pdMS_TO_TICKS(AFE_FETCH_TIMEOUT_MS));
+
+        if (s_stop_fetch) {
+            break;
+        }
+
+        if (result == NULL) {
+            TickType_t now = xTaskGetTickCount();
+            if (last_fetch_warning_tick == 0U ||
+                (now - last_fetch_warning_tick) >=
+                    pdMS_TO_TICKS(AFE_FETCH_WARNING_INTERVAL_MS)) {
+                ESP_LOGW(TAG, "AFE fetch returned no result");
+                last_fetch_warning_tick = now;
+            }
+            continue;
+        }
+
+        if (result->wakeup_state == WAKENET_DETECTED) {
+            if (!wake_detection_reported) {
+                if (result->wake_word_index <= 0 ||
+                    result->wakenet_model_index <= 0) {
+                    ESP_LOGW(TAG,
+                             "WakeNet detected a wake word with invalid "
+                             "indices: model %d, word %d",
+                             result->wakenet_model_index,
+                             result->wake_word_index);
+                } else {
+                    const voice_wake_event_t event = {
+                        .wake_word_index = result->wake_word_index,
+                        .wakenet_model_index = result->wakenet_model_index,
+                    };
+
+                    ESP_LOGI(TAG,
+                             "WakeNet detected event: model %d, word %d",
+                             event.wakenet_model_index,
+                             event.wake_word_index);
+                    if (xQueueSend(s_wake_event_queue, &event, 0) != pdTRUE) {
+                        ESP_LOGW(TAG,
+                                 "WakeNet event queue full; dropping event");
+                    }
+                }
+            }
+            wake_detection_reported = true;
+        } else {
+            wake_detection_reported = false;
+        }
+
+        if (result->data == NULL || result->data_size <= 0 ||
+            (result->data_size % (int)sizeof(int16_t)) != 0) {
+            ESP_LOGW(TAG, "AFE returned an invalid output frame");
+            continue;
+        }
+    }
+
+    xSemaphoreGive(s_fetch_stopped);
+    vTaskDelete(NULL);
+}
+
+esp_err_t voice_recognition_init(void)
+{
+    if (s_initialized || s_models != NULL || s_afe_data != NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    s_models = esp_srmodel_init(AFE_MODEL_PARTITION_LABEL);
+    if (s_models == NULL) {
+        ESP_LOGE(TAG, "Failed to load ESP-SR models from partition '%s'",
+                 AFE_MODEL_PARTITION_LABEL);
+        return ESP_ERR_NOT_FOUND;
+    }
+    ESP_LOGI(TAG, "Loaded ESP-SR model partition '%s'",
+             AFE_MODEL_PARTITION_LABEL);
+
+    if (esp_srmodel_exists(s_models, s_wakenet_model_name) < 0) {
+        ESP_LOGE(TAG, "WakeNet model '%s' is missing from the model partition",
+                 s_wakenet_model_name);
+        release_resources();
+        return ESP_ERR_NOT_FOUND;
+    }
+    ESP_LOGI(TAG, "WakeNet model '%s' is available",
+             s_wakenet_model_name);
+
+    afe_config_t *afe_config = afe_config_init(
+        "M",
+        s_models,
+        AFE_TYPE_SR,
+        AFE_MODE_HIGH_PERF);
+    if (afe_config == NULL) {
+        ESP_LOGE(TAG, "Failed to create AFE configuration");
+        release_resources();
+        return ESP_ERR_NO_MEM;
+    }
+
+    afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+    afe_config->aec_init = false;
+    afe_config->vad_init = true;
+    afe_config->vad_model_name = NULL;
+    afe_config->wakenet_init = true;
+    afe_config->wakenet_model_name = s_wakenet_model_name;
+    afe_config->wakenet_model_name_2 = NULL;
+    afe_config->wakenet_mode = DET_MODE_90;
+
+    s_afe_handle = esp_afe_handle_from_config(afe_config);
+    if (s_afe_handle == NULL) {
+        ESP_LOGE(TAG, "No ESP-SR AFE interface supports this configuration");
+        afe_config_free(afe_config);
+        release_resources();
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    s_afe_data = s_afe_handle->create_from_config(afe_config);
+    afe_config_free(afe_config);
+    if (s_afe_data == NULL) {
+        ESP_LOGE(TAG, "Failed to create ESP-SR AFE instance");
+        release_resources();
+        return ESP_ERR_NO_MEM;
+    }
+    if (s_afe_handle->print_pipeline != NULL) {
+        s_afe_handle->print_pipeline(s_afe_data);
+    }
+    ESP_LOGI(TAG,
+             "AFE initialized: input M, 16 kHz, SR high-performance, "
+             "WakeNet '%s', detection mode DET_MODE_90",
+             s_wakenet_model_name);
+
+    const int feed_samples = s_afe_handle->get_feed_chunksize(s_afe_data);
+    const int feed_channels = s_afe_handle->get_feed_channel_num(s_afe_data);
+    const int fetch_samples = s_afe_handle->get_fetch_chunksize(s_afe_data);
+    const int sample_rate = s_afe_handle->get_samp_rate(s_afe_data);
+
+    if (feed_samples <= 0 || feed_channels != 1 || fetch_samples <= 0 ||
+        sample_rate != AFE_SAMPLE_RATE_HZ) {
+        ESP_LOGE(TAG,
+                 "Unsupported AFE format: feed=%d samples x %d channels, "
+                 "fetch=%d samples, rate=%d Hz",
+                 feed_samples,
+                 feed_channels,
+                 fetch_samples,
+                 sample_rate);
+        release_resources();
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    s_feed_frame_samples = (size_t)feed_samples * (size_t)feed_channels;
+    if (s_feed_frame_samples >
+        (SIZE_MAX / sizeof(*s_feed_frame))) {
+        release_resources();
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    s_feed_frame = heap_caps_malloc(
+        s_feed_frame_samples * sizeof(*s_feed_frame),
+        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (s_feed_frame == NULL) {
+        ESP_LOGE(TAG, "Failed to allocate AFE feed frame");
+        release_resources();
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_fetch_stopped = xSemaphoreCreateBinary();
+    if (s_fetch_stopped == NULL) {
+        ESP_LOGE(TAG, "Failed to create AFE task synchronization semaphore");
+        release_resources();
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_wake_event_queue = xQueueCreate(WAKE_EVENT_QUEUE_LENGTH,
+                                      sizeof(voice_wake_event_t));
+    if (s_wake_event_queue == NULL) {
+        ESP_LOGE(TAG, "Failed to create WakeNet event queue");
+        release_resources();
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_stop_fetch = false;
+    s_initialized = true;
+    BaseType_t task_result = xTaskCreate(afe_fetch_task,
+                                         "sr_afe_fetch",
+                                         AFE_FETCH_TASK_STACK_SIZE,
+                                         NULL,
+                                         AFE_FETCH_TASK_PRIORITY,
+                                         &s_fetch_task);
+    if (task_result != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create AFE fetch task");
+        release_resources();
+        return ESP_ERR_NO_MEM;
+    }
+
+    const uint32_t internal_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const uint32_t psram_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    ESP_LOGI(TAG,
+             "Heap after AFE init: internal free %u bytes (largest %u), "
+             "PSRAM free %u bytes (largest %u)",
+             (unsigned)heap_caps_get_free_size(internal_caps),
+             (unsigned)heap_caps_get_largest_free_block(internal_caps),
+             (unsigned)heap_caps_get_free_size(psram_caps),
+             (unsigned)heap_caps_get_largest_free_block(psram_caps));
+    ESP_LOGI(TAG,
+             "AFE ready: 16 kHz mono PCM16, feed frame %d samples, "
+             "fetch frame %d samples",
+             feed_samples,
+             fetch_samples);
+    return ESP_OK;
+}
+
+esp_err_t voice_recognition_process_samples(const int32_t *samples,
+                                            size_t sample_count)
+{
+    if (!s_initialized || s_stop_fetch) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (samples == NULL || sample_count == 0U) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    for (size_t i = 0; i < sample_count; i++) {
+        if (samples[i] < INMP441_SAMPLE_MIN ||
+            samples[i] > INMP441_SAMPLE_MAX) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    for (size_t i = 0; i < sample_count; i++) {
+        s_feed_frame[s_feed_samples_filled++] =
+            (int16_t)(samples[i] / 256);
+
+        if (s_feed_samples_filled == s_feed_frame_samples) {
+            int feed_result = s_afe_handle->feed(s_afe_data, s_feed_frame);
+            s_feed_samples_filled = 0U;
+            if (feed_result <= 0) {
+                ESP_LOGE(TAG, "AFE rejected an input frame: %d", feed_result);
+                return ESP_FAIL;
+            }
+        }
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t voice_recognition_get_wake_event(voice_wake_event_t *event,
+                                           uint32_t timeout_ms)
+{
+    if (event == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_initialized || s_wake_event_queue == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (xQueueReceive(s_wake_event_queue,
+                      event,
+                      pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
+        return ESP_OK;
+    }
+
+    return ESP_ERR_TIMEOUT;
+}
+
+esp_err_t voice_recognition_deinit(void)
+{
+    if (!s_initialized) {
+        return ESP_OK;
+    }
+
+    s_stop_fetch = true;
+    if (s_fetch_task != NULL &&
+        xSemaphoreTake(s_fetch_stopped,
+                       pdMS_TO_TICKS(AFE_FETCH_TIMEOUT_MS + 1000U)) != pdTRUE) {
+        ESP_LOGE(TAG, "Timed out waiting for the AFE fetch task to stop");
+        return ESP_ERR_TIMEOUT;
+    }
+
+    release_resources();
+    ESP_LOGI(TAG, "AFE and model resources released");
+    return ESP_OK;
+}
