@@ -1,5 +1,14 @@
 idf_component_register(
-    SRCS "tof.c"
-    INCLUDE_DIRS "include"
-    REQUIRES i2c_bus
+    SRCS
+        "tof_sensor.c"
+        "driver/src/vl53l5cx_api.c"
+    INCLUDE_DIRS
+        "include"
+        "driver/inc"
+    REQUIRES
+        esp_driver_i2c
+        freertos
+        heap
+        i2c_bus
+        log
 )

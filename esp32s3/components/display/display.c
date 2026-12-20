@@ -39,6 +39,7 @@ static uint8_t s_framebuffer[OLED_FRAMEBUFFER_SIZE];
 static display_emotion_t s_emotion;
 static TickType_t s_emotion_started_tick;
 static TickType_t s_last_frame_tick;
+static bool s_display_powered;
 static bool s_frame_pending;
 static bool s_dizzy_active;
 static TickType_t s_dizzy_started_tick;
@@ -92,10 +93,8 @@ static esp_err_t initialize_controller(void)
         {0xDB, 0x35, true},  /* VCOM deselect level */
         {0xA4, 0x00, false}, /* Follow display RAM */
         {0xA6, 0x00, false}, /* Normal display */
-        {0xAF, 0x00, false}, /* Display on */
+        {0xAE, 0x00, false}, /* Display off */
     };
-
-    vTaskDelay(pdMS_TO_TICKS(100));
 
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
         esp_err_t err;
@@ -109,6 +108,10 @@ static esp_err_t initialize_controller(void)
             ESP_LOGE(TAG, "Failed sending SH1106 initialization command 0x%02X: %s",
                      commands[i].command, esp_err_to_name(err));
             return err;
+        }
+
+        if (i == 0U) {
+            vTaskDelay(pdMS_TO_TICKS(100));
         }
     }
 
@@ -728,6 +731,7 @@ esp_err_t display_init(void)
 
     s_emotion = DISPLAY_EMOTION_HAPPY;
     s_emotion_started_tick = xTaskGetTickCount();
+    s_display_powered = false;
     s_standard_blink_active = false;
     s_dizzy_active = false;
     s_frame_pending = true;
@@ -735,9 +739,38 @@ esp_err_t display_init(void)
     return ESP_OK;
 }
 
+esp_err_t display_set_power(bool enabled)
+{
+    if (s_oled == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_display_powered == enabled) {
+        return ESP_OK;
+    }
+
+    esp_err_t err = send_command(enabled ? 0xAF : 0xAE);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to turn OLED %s: %s",
+                 enabled ? "on" : "off",
+                 esp_err_to_name(err));
+        return err;
+    }
+
+    s_display_powered = enabled;
+    if (enabled) {
+        s_frame_pending = true;
+        s_last_frame_tick = 0;
+    }
+
+    return ESP_OK;
+}
+
 esp_err_t display_show_test_pattern(void)
 {
     if (s_oled == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_display_powered) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -780,7 +813,6 @@ esp_err_t display_start_dizzy_animation(void)
     s_frame_pending = true;
     s_last_frame_tick = 0;
 
-    ESP_LOGI(TAG, "Dizzy animation started");
     return ESP_OK;
 }
 
@@ -804,8 +836,6 @@ esp_err_t display_set_standard_blink_mode(display_blink_mode_t mode)
     s_blink_repeat_after_current = false;
     s_frame_pending = true;
 
-    ESP_LOGI(TAG, "Standard blinking mode: %s",
-             (mode == DISPLAY_BLINK_NORMAL) ? "normal" : "speed");
     return ESP_OK;
 }
 
@@ -813,6 +843,9 @@ esp_err_t display_update(void)
 {
     if (s_oled == NULL) {
         return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_display_powered) {
+        return ESP_OK;
     }
 
     TickType_t now = xTaskGetTickCount();

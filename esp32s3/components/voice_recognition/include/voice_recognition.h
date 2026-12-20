@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,6 +10,10 @@ typedef struct {
     int wake_word_index;
     int wakenet_model_index;
 } voice_wake_event_t;
+
+typedef struct {
+    int command_id;
+} voice_command_event_t;
 
 /* Initialize the ESP-SR AFE and enable the configured WakeNet model. */
 esp_err_t voice_recognition_init(void);
@@ -25,6 +30,16 @@ esp_err_t voice_recognition_process_samples(const int32_t *samples,
  */
 esp_err_t voice_recognition_get_wake_event(voice_wake_event_t *event,
                                            uint32_t timeout_ms);
+
+/*
+ * Receive a MultiNet command event. Returns ESP_ERR_TIMEOUT when no event is
+ * available, and ESP_ERR_INVALID_STATE if MultiNet is unavailable.
+ */
+esp_err_t voice_recognition_get_command_event(voice_command_event_t *event,
+                                              uint32_t timeout_ms);
+
+/* Report whether MultiNet initialized successfully alongside WakeNet. */
+bool voice_recognition_multinet_ready(void);
 
 /* Stop the AFE fetch task and release AFE/model resources. */
 esp_err_t voice_recognition_deinit(void);

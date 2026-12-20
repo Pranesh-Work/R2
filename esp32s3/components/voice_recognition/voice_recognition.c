@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "local_ai.h"
 #include "esp_afe_config.h"
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
@@ -21,7 +22,7 @@
 #define WAKE_EVENT_QUEUE_LENGTH              4U
 #define AFE_FETCH_TIMEOUT_MS              100U
 #define AFE_FETCH_WARNING_INTERVAL_MS      500U
-#define AFE_FETCH_TASK_STACK_SIZE        4096U
+#define AFE_FETCH_TASK_STACK_SIZE        8192U
 #define AFE_FETCH_TASK_PRIORITY             4U
 
 #define INMP441_SAMPLE_MIN             (-8388608)
@@ -37,11 +38,13 @@ static esp_afe_sr_data_t *s_afe_data;
 static int16_t *s_feed_frame;
 static size_t s_feed_frame_samples;
 static size_t s_feed_samples_filled;
+static size_t s_fetch_frame_samples;
 static TaskHandle_t s_fetch_task;
 static SemaphoreHandle_t s_fetch_stopped;
 static QueueHandle_t s_wake_event_queue;
 static volatile bool s_stop_fetch;
 static bool s_initialized;
+static bool s_local_ai_ready;
 
 static void release_resources(void)
 {
@@ -52,15 +55,25 @@ static void release_resources(void)
 
     s_afe_handle = NULL;
 
-    if (s_models != NULL) {
-        esp_srmodel_deinit(s_models);
-        s_models = NULL;
-    }
-
     free(s_feed_frame);
     s_feed_frame = NULL;
     s_feed_frame_samples = 0U;
     s_feed_samples_filled = 0U;
+    s_fetch_frame_samples = 0U;
+
+    if (s_local_ai_ready) {
+        esp_err_t err = local_ai_deinit();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to release MultiNet: %s",
+                     esp_err_to_name(err));
+        }
+        s_local_ai_ready = false;
+    }
+
+    if (s_models != NULL) {
+        esp_srmodel_deinit(s_models);
+        s_models = NULL;
+    }
 
     if (s_fetch_stopped != NULL) {
         vSemaphoreDelete(s_fetch_stopped);
@@ -88,6 +101,7 @@ static void afe_fetch_task(void *parameter)
         afe_fetch_result_t *result = s_afe_handle->fetch_with_delay(
             s_afe_data,
             pdMS_TO_TICKS(AFE_FETCH_TIMEOUT_MS));
+        bool wake_detection_frame = false;
 
         if (s_stop_fetch) {
             break;
@@ -127,6 +141,19 @@ static void afe_fetch_task(void *parameter)
                         ESP_LOGW(TAG,
                                  "WakeNet event queue full; dropping event");
                     }
+
+                    if (event.wakenet_model_index == 1 &&
+                        event.wake_word_index == 1 &&
+                        s_local_ai_ready) {
+                        esp_err_t err = local_ai_start_command_listening();
+                        if (err != ESP_OK) {
+                            ESP_LOGW(TAG,
+                                     "Failed to start MultiNet listening: %s",
+                                     esp_err_to_name(err));
+                        } else {
+                            wake_detection_frame = true;
+                        }
+                    }
                 }
             }
             wake_detection_reported = true;
@@ -135,9 +162,21 @@ static void afe_fetch_task(void *parameter)
         }
 
         if (result->data == NULL || result->data_size <= 0 ||
-            (result->data_size % (int)sizeof(int16_t)) != 0) {
+            (result->data_size % (int)sizeof(int16_t)) != 0 ||
+            (size_t)(result->data_size / (int)sizeof(int16_t)) !=
+                s_fetch_frame_samples) {
             ESP_LOGW(TAG, "AFE returned an invalid output frame");
             continue;
+        }
+
+        if (s_local_ai_ready && !wake_detection_frame) {
+            esp_err_t err = local_ai_process_audio_frame(
+                result->data,
+                s_fetch_frame_samples);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "MultiNet audio processing failed: %s",
+                         esp_err_to_name(err));
+            }
         }
     }
 
@@ -178,6 +217,15 @@ esp_err_t voice_recognition_init(void)
         ESP_LOGE(TAG, "Failed to create AFE configuration");
         release_resources();
         return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t local_ai_err = local_ai_init(s_models);
+    if (local_ai_err == ESP_OK) {
+        s_local_ai_ready = true;
+    } else {
+        ESP_LOGW(TAG,
+                 "MultiNet initialization failed; retaining WakeNet: %s",
+                 esp_err_to_name(local_ai_err));
     }
 
     afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
@@ -231,6 +279,7 @@ esp_err_t voice_recognition_init(void)
     }
 
     s_feed_frame_samples = (size_t)feed_samples * (size_t)feed_channels;
+    s_fetch_frame_samples = (size_t)fetch_samples;
     if (s_feed_frame_samples >
         (SIZE_MAX / sizeof(*s_feed_frame))) {
         release_resources();
@@ -343,6 +392,29 @@ esp_err_t voice_recognition_get_wake_event(voice_wake_event_t *event,
     }
 
     return ESP_ERR_TIMEOUT;
+}
+
+esp_err_t voice_recognition_get_command_event(voice_command_event_t *event,
+                                              uint32_t timeout_ms)
+{
+    if (event == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_initialized || !s_local_ai_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    local_ai_command_event_t local_event;
+    esp_err_t err = local_ai_get_command_event(&local_event, timeout_ms);
+    if (err == ESP_OK) {
+        event->command_id = local_event.command_id;
+    }
+    return err;
+}
+
+bool voice_recognition_multinet_ready(void)
+{
+    return s_initialized && s_local_ai_ready;
 }
 
 esp_err_t voice_recognition_deinit(void)

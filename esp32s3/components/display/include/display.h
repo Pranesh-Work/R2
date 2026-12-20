@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdbool.h>
+
 #include "esp_err.h"
 
 typedef enum {
@@ -18,6 +20,7 @@ typedef enum {
 } display_blink_mode_t;
 
 esp_err_t display_init(void);
+esp_err_t display_set_power(bool enabled);
 esp_err_t display_show_test_pattern(void);
 esp_err_t display_set_emotion(display_emotion_t emotion);
 esp_err_t display_start_dizzy_animation(void);

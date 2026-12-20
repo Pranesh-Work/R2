@@ -3,6 +3,7 @@
 #include "i2c_bus.h"
 #include "imu.h"
 #include "touch.h"
+#include "tof_sensor.h"
 #include "voice_recognition.h"
 
 #include <math.h>
@@ -17,7 +18,8 @@
 #include "freertos/task.h"
 
 #define BLUSH_DURATION_MS              3000U
-#define EMOTION_DURATION_MS            5000U
+#define EMOTION_DURATION_MS            4000U
+#define SLEEP_DURATION_MS              4000U
 #define DIZZY_DURATION_MS              3500U
 #define DIZZY_COOLDOWN_MS              2000U
 #define NORMAL_BLINK_DURATION_MS      15000U
@@ -52,28 +54,14 @@ static void log_psram_heap(void)
              (unsigned)largest_block);
 }
 
-static const display_emotion_t s_emotion_sequence[] = {
-    DISPLAY_EMOTION_HAPPY,
-    DISPLAY_EMOTION_SAD,
-    DISPLAY_EMOTION_ANGRY,
-    DISPLAY_EMOTION_SLEEPY,
-    DISPLAY_EMOTION_SURPRISED,
-};
-
-static const char *s_emotion_names[] = {
-    "happy",
-    "sad",
-    "angry",
-    "sleepy",
-    "surprised",
-};
-
 typedef enum {
-    R2_STATE_STANDARD,
-    R2_STATE_BLUSH,
-    R2_STATE_EMOTION,
-    R2_STATE_DIZZY,
-} r2_state_t;
+    DISPLAY_OFF,
+    DISPLAY_NORMAL,
+    DISPLAY_EMOTION,
+    DISPLAY_SLEEP_ANIMATION,
+    DISPLAY_TOUCH_BLUSH,
+    DISPLAY_DIZZY,
+} r2_display_state_t;
 
 static void enter_standard_mode(TickType_t now,
                                 bool *speed_mode_active,
@@ -84,8 +72,6 @@ static void enter_standard_mode(TickType_t now,
 
     ESP_ERROR_CHECK(
         display_set_standard_blink_mode(DISPLAY_BLINK_NORMAL));
-
-    ESP_LOGI(TAG, "Entering standard mode: normal blinking");
 }
 
 static float vector_magnitude(float x, float y, float z)
@@ -210,12 +196,16 @@ static void start_audio_input(void)
     }
 }
 
-static void handle_wake_events(void)
+static bool handle_wake_events(TickType_t now,
+                               r2_display_state_t *display_state,
+                               bool *speed_mode_active,
+                               TickType_t *standard_mode_started_tick)
 {
     if (!s_voice_recognition_ready) {
-        return;
+        return false;
     }
 
+    bool wake_detected = false;
     voice_wake_event_t event;
     esp_err_t err;
     do {
@@ -228,6 +218,14 @@ static void handle_wake_events(void)
                          "(model %d, word %d)",
                          event.wakenet_model_index,
                          event.wake_word_index);
+                wake_detected = true;
+                ESP_ERROR_CHECK(display_set_power(true));
+                *display_state = DISPLAY_NORMAL;
+                enter_standard_mode(now,
+                                    speed_mode_active,
+                                    standard_mode_started_tick);
+                ESP_LOGI(TAG,
+                         "Action: WakeNet restored normal blinking");
             } else {
                 ESP_LOGW(TAG,
                          "WakeNet event has unknown indices: "
@@ -242,17 +240,146 @@ static void handle_wake_events(void)
         ESP_LOGW(TAG, "Failed to receive WakeNet event: %s",
                  esp_err_to_name(err));
     }
+
+    return wake_detected;
+}
+
+static const char *command_name(int command_id)
+{
+    switch (command_id) {
+    case 1:
+        return "MOVE FRONT";
+    case 2:
+        return "MOVE BACK";
+    case 3:
+        return "TURN LEFT";
+    case 4:
+        return "TURN RIGHT";
+    case 5:
+        return "STOP";
+    case 6:
+        return "BE HAPPY";
+    case 7:
+        return "BE SAD";
+    case 8:
+        return "BE ANGRY";
+    case 9:
+        return "BE SURPRISED";
+    case 10:
+        return "GO TO SLEEP";
+    case 11:
+        return "WAKE UP";
+    case 12:
+        return "ENJOY";
+    default:
+        return NULL;
+    }
+}
+
+static bool handle_command_events(TickType_t now,
+                                  r2_display_state_t *display_state,
+                                  TickType_t *display_state_started_tick,
+                                  bool *speed_mode_active,
+                                  TickType_t *standard_mode_started_tick)
+{
+    if (!s_voice_recognition_ready ||
+        !voice_recognition_multinet_ready()) {
+        return false;
+    }
+
+    bool display_command_handled = false;
+    voice_command_event_t event;
+    esp_err_t err;
+    do {
+        err = voice_recognition_get_command_event(&event, 0U);
+        if (err == ESP_OK) {
+            const char *name = command_name(event.command_id);
+            if (name == NULL) {
+                ESP_LOGW(TAG, "MultiNet returned unknown command ID %d",
+                         event.command_id);
+                continue;
+            }
+
+            ESP_LOGI(TAG, "MultiNet recognized: %s (ID %d)",
+                     name, event.command_id);
+
+            display_emotion_t emotion;
+            const char *emotion_name = NULL;
+            switch (event.command_id) {
+            case 6:
+                emotion = DISPLAY_EMOTION_HAPPY;
+                emotion_name = "happy";
+                break;
+            case 7:
+                emotion = DISPLAY_EMOTION_SAD;
+                emotion_name = "sad";
+                break;
+            case 8:
+                emotion = DISPLAY_EMOTION_ANGRY;
+                emotion_name = "angry";
+                break;
+            case 9:
+                emotion = DISPLAY_EMOTION_SURPRISED;
+                emotion_name = "surprised";
+                break;
+            case 10:
+                display_command_handled = true;
+                if (*display_state == DISPLAY_OFF) {
+                    continue;
+                }
+
+                ESP_ERROR_CHECK(
+                    display_set_emotion(DISPLAY_EMOTION_SLEEPY));
+                *display_state = DISPLAY_SLEEP_ANIMATION;
+                *display_state_started_tick = now;
+                *speed_mode_active = false;
+                ESP_LOGI(TAG,
+                         "Action: Showing sleep animation for %u ms",
+                         (unsigned)SLEEP_DURATION_MS);
+                continue;
+            case 11:
+                display_command_handled = true;
+                if (*display_state == DISPLAY_OFF) {
+                    continue;
+                }
+
+                *display_state = DISPLAY_NORMAL;
+                enter_standard_mode(now,
+                                    speed_mode_active,
+                                    standard_mode_started_tick);
+                ESP_LOGI(TAG, "Action: Returning to normal blinking");
+                continue;
+            default:
+                continue;
+            }
+
+            display_command_handled = true;
+            if (*display_state == DISPLAY_OFF ||
+                *display_state == DISPLAY_SLEEP_ANIMATION) {
+                continue;
+            }
+
+            ESP_ERROR_CHECK(display_set_emotion(emotion));
+            *speed_mode_active = false;
+            *display_state = DISPLAY_EMOTION;
+            *display_state_started_tick = now;
+            ESP_LOGI(TAG, "Action: Displaying %s emotion for %u ms",
+                     emotion_name,
+                     (unsigned)EMOTION_DURATION_MS);
+        }
+    } while (err == ESP_OK);
+
+    if (err != ESP_ERR_TIMEOUT) {
+        ESP_LOGW(TAG, "Failed to receive MultiNet command event: %s",
+                 esp_err_to_name(err));
+    }
+
+    return display_command_handled;
 }
 
 void app_main(void)
 {
-    const size_t emotion_count =
-        sizeof(s_emotion_sequence) / sizeof(s_emotion_sequence[0]);
-
-    size_t next_emotion_index = 0;
-    display_emotion_t pending_emotion = DISPLAY_EMOTION_HAPPY;
-
-    r2_state_t state = R2_STATE_STANDARD;
+    r2_display_state_t display_state = DISPLAY_OFF;
 
     bool was_touched = false;
     bool speed_mode_active = false;
@@ -275,18 +402,32 @@ void app_main(void)
     ESP_ERROR_CHECK(imu_init());
     ESP_ERROR_CHECK(display_init());
     ESP_ERROR_CHECK(touch_init());
+    esp_err_t tof_err = tof_sensor_init();
+    if (tof_err != ESP_OK) {
+        ESP_LOGE(TAG, "VL53L5CX initialization failed; continuing without ToF: %s",
+                 esp_err_to_name(tof_err));
+    }
     start_audio_input();
 
     now = xTaskGetTickCount();
-    enter_standard_mode(now, &speed_mode_active,
-                        &standard_mode_started_tick);
+    standard_mode_started_tick = now;
 
     for (;;) {
         bool is_touched = false;
         bool imu_sample_valid = false;
         now = xTaskGetTickCount();
 
-        handle_wake_events();
+        const bool wake_detected = handle_wake_events(
+            now,
+            &display_state,
+            &speed_mode_active,
+            &standard_mode_started_tick);
+        const bool display_command_handled = handle_command_events(
+            now,
+            &display_state,
+            &state_started_tick,
+            &speed_mode_active,
+            &standard_mode_started_tick);
 
         ESP_ERROR_CHECK(touch_read(&is_touched));
 
@@ -299,27 +440,22 @@ void app_main(void)
             previous_imu_sample_valid = false;
         }
 
-        if (is_touched && !was_touched && state != R2_STATE_BLUSH &&
-            state != R2_STATE_DIZZY) {
-            pending_emotion = s_emotion_sequence[next_emotion_index];
-            next_emotion_index =
-                (next_emotion_index + 1U) % emotion_count;
-
-            state = R2_STATE_BLUSH;
+        if (!wake_detected && !display_command_handled &&
+            is_touched && !was_touched &&
+            display_state == DISPLAY_NORMAL) {
+            display_state = DISPLAY_TOUCH_BLUSH;
             state_started_tick = now;
 
             ESP_ERROR_CHECK(display_set_emotion(DISPLAY_EMOTION_BLUSH));
 
             ESP_LOGI(TAG,
-                     "Touch detected: blush for %u ms; next emotion: %s",
-                     (unsigned)BLUSH_DURATION_MS,
-                     s_emotion_names[(next_emotion_index + emotion_count - 1U)
-                                     % emotion_count]);
+                     "Touch detected: displaying blush for %u ms",
+                     (unsigned)BLUSH_DURATION_MS);
         }
 
         was_touched = is_touched;
 
-        if (imu_sample_valid && state == R2_STATE_STANDARD) {
+        if (imu_sample_valid && display_state == DISPLAY_NORMAL) {
             bool shake = shake_detected(&imu_data,
                                         &previous_acceleration,
                                         &previous_imu_sample_valid,
@@ -330,7 +466,7 @@ void app_main(void)
                 ((now - last_shake_tick) >= pdMS_TO_TICKS(DIZZY_COOLDOWN_MS));
 
             if (shake && cooldown_complete) {
-                state = R2_STATE_DIZZY;
+                display_state = DISPLAY_DIZZY;
                 state_started_tick = now;
                 last_shake_tick = now;
                 speed_mode_active = false;
@@ -344,35 +480,35 @@ void app_main(void)
             shake_hits = 0;
         }
 
-        if (state == R2_STATE_DIZZY) {
+        if (display_state == DISPLAY_DIZZY) {
             if ((now - state_started_tick) >=
                 pdMS_TO_TICKS(DIZZY_DURATION_MS)) {
-                state = R2_STATE_STANDARD;
+                display_state = DISPLAY_NORMAL;
                 enter_standard_mode(now, &speed_mode_active,
                                     &standard_mode_started_tick);
-                ESP_LOGI(TAG, "Dizzy reaction finished; returning to normal");
             }
-        } else if (state == R2_STATE_BLUSH) {
+        } else if (display_state == DISPLAY_TOUCH_BLUSH) {
             if ((now - state_started_tick) >=
                 pdMS_TO_TICKS(BLUSH_DURATION_MS)) {
-                state = R2_STATE_EMOTION;
-                state_started_tick = now;
-
-                ESP_ERROR_CHECK(display_set_emotion(pending_emotion));
-
-                ESP_LOGI(TAG, "Showing %s emotion for %u ms",
-                         s_emotion_names[(next_emotion_index +
-                                          emotion_count - 1U) % emotion_count],
-                         (unsigned)EMOTION_DURATION_MS);
-            }
-        } else if (state == R2_STATE_EMOTION) {
-            if ((now - state_started_tick) >=
-                pdMS_TO_TICKS(EMOTION_DURATION_MS)) {
-                state = R2_STATE_STANDARD;
+                display_state = DISPLAY_NORMAL;
                 enter_standard_mode(now, &speed_mode_active,
                                     &standard_mode_started_tick);
             }
-        } else if (state == R2_STATE_STANDARD) {
+        } else if (display_state == DISPLAY_EMOTION) {
+            if ((now - state_started_tick) >=
+                pdMS_TO_TICKS(EMOTION_DURATION_MS)) {
+                display_state = DISPLAY_NORMAL;
+                enter_standard_mode(now, &speed_mode_active,
+                                    &standard_mode_started_tick);
+            }
+        } else if (display_state == DISPLAY_SLEEP_ANIMATION) {
+            if ((now - state_started_tick) >=
+                pdMS_TO_TICKS(SLEEP_DURATION_MS)) {
+                ESP_ERROR_CHECK(display_set_power(false));
+                display_state = DISPLAY_OFF;
+                ESP_LOGI(TAG, "Action: OLED off after sleep animation");
+            }
+        } else if (display_state == DISPLAY_NORMAL) {
             TickType_t mode_elapsed =
                 now - standard_mode_started_tick;
 
@@ -383,8 +519,6 @@ void app_main(void)
 
                 ESP_ERROR_CHECK(
                     display_set_standard_blink_mode(DISPLAY_BLINK_SPEED));
-
-                ESP_LOGI(TAG, "Switching to speed blinking for 10 seconds");
             } else if (speed_mode_active &&
                        mode_elapsed >=
                        pdMS_TO_TICKS(SPEED_BLINK_DURATION_MS)) {
@@ -393,8 +527,6 @@ void app_main(void)
 
                 ESP_ERROR_CHECK(
                     display_set_standard_blink_mode(DISPLAY_BLINK_NORMAL));
-
-                ESP_LOGI(TAG, "Switching to normal blinking for 15 seconds");
             }
         }
 
