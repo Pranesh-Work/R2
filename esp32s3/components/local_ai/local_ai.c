@@ -261,6 +261,22 @@ esp_err_t local_ai_start_command_listening(void)
     return ESP_OK;
 }
 
+esp_err_t local_ai_stop_command_listening(void)
+{
+    if (!s_initialized || s_multinet == NULL || s_multinet_data == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (s_is_listening) {
+        reset_listening(false);
+    }
+    if (s_command_event_queue != NULL) {
+        xQueueReset(s_command_event_queue);
+    }
+
+    return ESP_OK;
+}
+
 esp_err_t local_ai_process_audio_frame(const int16_t *samples,
                                        size_t sample_count)
 {

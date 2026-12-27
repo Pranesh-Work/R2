@@ -41,6 +41,7 @@
 static const char *TAG = "BMI323";
 
 static i2c_master_dev_handle_t bmi323_handle = NULL;
+static bool s_initialized;
 
 /* Read a register or a sequence of registers.
  * BMI323 I2C reads return two dummy bytes before the register data.
@@ -56,7 +57,12 @@ static esp_err_t bmi323_read_registers(
 
     uint8_t rx_buffer[data_length + BMI323_READ_DUMMY_BYTES];
 
-    esp_err_t err = i2c_master_transmit_receive(
+    esp_err_t err = i2c_bus_lock(BMI323_I2C_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = i2c_master_transmit_receive(
         bmi323_handle,
         &reg,
         1,
@@ -64,9 +70,13 @@ static esp_err_t bmi323_read_registers(
         sizeof(rx_buffer),
         BMI323_I2C_TIMEOUT_MS
     );
+    esp_err_t unlock_err = i2c_bus_unlock();
 
     if (err != ESP_OK) {
         return err;
+    }
+    if (unlock_err != ESP_OK) {
+        return unlock_err;
     }
 
     for (size_t i = 0; i < data_length; i++) {
@@ -89,12 +99,19 @@ static esp_err_t bmi323_write_register(uint8_t reg, uint16_t value)
         (uint8_t)((value >> 8) & 0xFF)
     };
 
-    return i2c_master_transmit(
+    esp_err_t err = i2c_bus_lock(BMI323_I2C_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = i2c_master_transmit(
         bmi323_handle,
         tx_buffer,
         sizeof(tx_buffer),
         BMI323_I2C_TIMEOUT_MS
     );
+    esp_err_t unlock_err = i2c_bus_unlock();
+    return (err != ESP_OK) ? err : unlock_err;
 }
 
 static esp_err_t bmi323_write_register_retry(
@@ -155,8 +172,7 @@ static int16_t bmi323_decode_int16(const uint8_t *data)
 
 esp_err_t imu_init(void)
 {
-    if (bmi323_handle != NULL) {
-        ESP_LOGW(TAG, "BMI323 is already initialized");
+    if (s_initialized) {
         return ESP_OK;
     }
 
@@ -175,17 +191,19 @@ esp_err_t imu_init(void)
         .scl_speed_hz = 100000
     };
 
-    err = i2c_master_bus_add_device(
-        bus_handle,
-        &device_config,
-        &bmi323_handle
-    );
+    if (bmi323_handle == NULL) {
+        err = i2c_master_bus_add_device(
+            bus_handle,
+            &device_config,
+            &bmi323_handle
+        );
 
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to add BMI323 to I2C bus: %s",
-                 esp_err_to_name(err));
-        bmi323_handle = NULL;
-        return err;
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to add BMI323 to I2C bus: %s",
+                     esp_err_to_name(err));
+            bmi323_handle = NULL;
+            return err;
+        }
     }
 
     /*
@@ -304,6 +322,7 @@ esp_err_t imu_init(void)
     ESP_LOGI(TAG, "Gyroscope configured: 100 Hz, ±500 dps");
     ESP_LOGI(TAG, "BMI323 initialization completed");
 
+    s_initialized = true;
     return ESP_OK;
 
 init_failed:
@@ -327,7 +346,7 @@ esp_err_t imu_read(imu_data_t *data)
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (bmi323_handle == NULL) {
+    if (!s_initialized || bmi323_handle == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -367,5 +386,65 @@ esp_err_t imu_read(imu_data_t *data)
     data->angular_velocity_dps.z =
         (float)gyr_z / BMI323_GYR_LSB_PER_DPS;
 
+    return ESP_OK;
+}
+
+esp_err_t imu_deinit(void)
+{
+    bool temporary_handle = false;
+    if (bmi323_handle == NULL) {
+        i2c_master_bus_handle_t bus_handle = NULL;
+        esp_err_t err = i2c_bus_get_handle(&bus_handle);
+        if (err != ESP_OK) {
+            return err;
+        }
+
+        const i2c_device_config_t device_config = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = BMI323_I2C_ADDRESS,
+            .scl_speed_hz = 100000,
+        };
+        err = i2c_master_bus_add_device(
+            bus_handle,
+            &device_config,
+            &bmi323_handle);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to register BMI323 for standby reset: %s",
+                     esp_err_to_name(err));
+            bmi323_handle = NULL;
+            return err;
+        }
+        temporary_handle = true;
+    }
+
+    esp_err_t err = bmi323_write_register_retry(
+        BMI323_CMD_REG,
+        BMI323_SOFT_RESET,
+        "BMI323 standby reset");
+    if (err != ESP_OK) {
+        if (temporary_handle) {
+            esp_err_t remove_err =
+                i2c_master_bus_rm_device(bmi323_handle);
+            if (remove_err != ESP_OK) {
+                ESP_LOGE(TAG,
+                         "Failed to remove BMI323 standby-reset device: %s",
+                         esp_err_to_name(remove_err));
+            } else {
+                bmi323_handle = NULL;
+            }
+        }
+        return err;
+    }
+
+    err = i2c_master_bus_rm_device(bmi323_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to remove BMI323 I2C device: %s",
+                 esp_err_to_name(err));
+        return err;
+    }
+
+    bmi323_handle = NULL;
+    s_initialized = false;
+    ESP_LOGI(TAG, "BMI323 reset and deinitialized");
     return ESP_OK;
 }

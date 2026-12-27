@@ -10,15 +10,17 @@ pinned through the Component Manager manifest and lockfile.
 - TTP223 touch input on GPIO 10.
 - BMI323 accelerometer/gyroscope used for shake detection.
 - INMP441 microphone capture and ESP-SR AFE/WakeNet processing.
+- WakeNet-controlled standby/active peripheral lifecycle.
+- VL53L5CX 8x8 ranging at 5 Hz with directional obstacle awareness.
 - WakeNet model `wn10_hiesp`, which recognizes the temporary phrase
   "Hi, ESP". Detection events are logged by the AFE task and handled in the
   application loop.
 
 The final wake phrase "Hey R2" is not in the current built-in model and has
-not been replaced or implemented. MultiNet is included in the model package
-but is not initialized; fixed command recognition is not active. ToF, audio
-output, motor control, and camera communication are not integrated into this
-application.
+not been replaced or implemented. The existing MultiNet vocabulary remains
+available only in active mode. Obstacle awareness reports measurements and
+does not control motors. Audio output and camera communication are not
+integrated into this application.
 
 ## Hardware connections
 
@@ -31,6 +33,7 @@ application.
 | INMP441 | WS/LRCLK | GPIO 5 |
 | INMP441 | SD/DOUT | GPIO 6 |
 | INMP441 | L/R | GND (left channel) |
+| SmartElex VL53L5CX (TIFSS0392) | Power / I2C | 3V3, GND, shared SDA/SCL |
 | SH1106 | I2C address | `0x3C` (7-bit), 100 kHz |
 
 Power the microphone and display according to their module specifications,
@@ -38,23 +41,47 @@ share ground with the ESP32-S3, and use suitable external I2C pull-ups.
 
 ## Runtime behavior
 
-The application initializes the shared I2C bus, BMI323, display, touch input,
-microphone, and voice-recognition component. The microphone capture task is
-the only reader of the I2S channel. It sends its captured samples to the AFE;
-the AFE fetch task sends WakeNet events to the main application loop. The
-application reports the `wn10_hiesp` event as "Hi, ESP".
+At boot the application initializes the shared I2C bus and OLED controller
+(left powered off), then starts microphone capture and WakeNet. BMI323, touch
+processing, and ToF ranging activate asynchronously after WakeNet detects
+"Hi, ESP". `GO TO SLEEP` returns the peripherals to standby while microphone
+capture and WakeNet continue. The microphone capture task is the only reader
+of the I2S channel.
+
+When ToF is active, its reader publishes a locked 64-zone snapshot for the
+obstacle detector. The detector classifies zones at or below 500 mm and
+reports nearest valid distance, region distances, and obstacle states. Array
+columns are grouped as LEFT (0-2), CENTER (3-4), and RIGHT (5-7); physical
+left/right orientation still requires confirmation on the assembled robot.
 
 The INMP441 uses 16 kHz, mono, 32-bit I2S slots containing signed 24-bit
 samples. The audio-input component converts the existing signed samples to
 PCM16 for the AFE and accumulates samples using the runtime AFE feed chunk
 size. The assumed sample alignment has not been independently measured.
 
-Standard blinking runs for 15 seconds, followed by speed blinking for
-10 seconds, repeating. A touch starts a three-second blush followed by the
-next emotion for five seconds. The emotion sequence is happy, sad, angry,
-sleepy, and surprised. Shake detection uses the acceleration delta and gyro
-thresholds in `main/main.c`; a detected shake starts a 3.5-second dizzy
-animation, with a two-second cooldown.
+The installed ToF module is the SmartElex VL53L5CX 64-Zone module, SKU
+TIFSS0392. Only 3V3, GND, SDA, and SCL are currently connected; LPn is unwired.
+Its exact PCB revision, LPn exposure, and logic-level compatibility have not
+been physically verified. GPIO7 is unassigned in project source, but its
+physical availability and use elsewhere on the assembled robot are also
+unverified, so firmware does not assign it.
+
+The ST ULD platform layer controls the VL53L5CX only over I2C.
+`tof_sensor_stop_ranging()` can put an initialized sensor to sleep during an
+orderly standby transition, but the firmware cannot guarantee recovery if the
+ESP32 resets while the sensor remains powered and ranging. A verified LPn
+connection or sensor power-control connection is required for a guaranteed
+hardware safe state after an unexpected MCU-only reset. Confirm the breakout
+revision, LPn pinout, and logic levels before adding that control.
+
+I2C0 transfers and probes use the shared bus mutex in addition to the ESP-IDF
+master's per-transaction serialization. OLED refreshes are suspended during
+the initial VL53L5CX firmware upload and resumed afterward; OLED transfer
+errors are reported and retried without aborting the application.
+
+In active mode, standard blinking runs for 15 seconds, followed by speed
+blinking for 10 seconds, repeating. A touch starts a three-second blush.
+Emotion and shake animations remain handled by the application loop.
 
 Periodic microphone RMS/peak, AFE/VAD frame, task-stack, and numeric IMU
 telemetry are disabled. Startup and error logs, interaction/animation event
@@ -72,5 +99,5 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 Replace `/dev/ttyACM0` if the board uses another port. The custom partition
 table in `partitions.csv` contains a 4 MiB factory application and a 6 MiB
-`model` data partition. `sdkconfig.defaults` selects 16 MB flash, Octal PSRAM,
-`wn10_hiesp`, and MN7 model assets; the firmware only activates WakeNet.
+`model` data partition. `sdkconfig.defaults` selects 16 MB flash, Octal PSRAM, `wn10_hiesp`, and MN7
+model assets. WakeNet remains active across standby/active transitions.

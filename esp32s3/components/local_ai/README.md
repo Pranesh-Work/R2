@@ -1,9 +1,9 @@
 # Local AI command recognition
 
-This component initializes ESP-SR 2.6.2 MultiNet model `mn7_en`, registers
-predefined English commands, and consumes mono signed PCM16 frames supplied by
-the existing AFE fetch task. It does not access the microphone or perform
-application actions.
+This component initializes ESP-SR 2.6.2 MultiNet model `mn7_en` when requested
+by the active-mode peripheral manager, registers predefined English commands,
+and consumes mono signed PCM16 frames supplied by the existing AFE fetch task.
+It does not access the microphone or perform application actions.
 
 ## Vocabulary and IDs
 
@@ -50,14 +50,17 @@ The AFE and MultiNet interfaces are both checked at initialization for a
 validated, then its samples are accumulated to the runtime MultiNet input
 frame size. Only the AFE fetch task calls the processing API.
 
-WakeNet activates one five-second command-listening window. MultiNet's
+After WakeNet activation, the peripheral manager prepares MultiNet outside the
+AFE fetch task. When active mode enables MultiNet, WakeNet starts one
+five-second command-listening window. Standby disables and clears command
+listening while WakeNet continues operating. MultiNet's
 `ESP_MN_STATE_TIMEOUT` also ends that window. On recognition or timeout,
 MultiNet state is cleaned and the AFE/WakeNet pipeline continues uninterrupted.
 Recognized IDs are delivered through a FreeRTOS queue.
 
 The OLED starts off. WakeNet turns it on and restores normal blinking without
 stopping the audio pipeline. The application displays IDs 6-9 for four seconds,
-then restores normal blinking; ID 10 shows the sleep expression for four
-seconds before powering the OLED off. ID 11 restores normal blinking while the
-display is on. A touch rising edge displays blush for three seconds, then
-returns to normal blinking; touch does not wake a powered-off display.
+then restores normal blinking. ID 10 transitions the robot to standby: command
+listening is disabled, peripheral processing stops, sensors are put into
+standby, and the OLED is powered off. ID 11 restores normal blinking while the
+display is on. Touch processing is active only after WakeNet activation.

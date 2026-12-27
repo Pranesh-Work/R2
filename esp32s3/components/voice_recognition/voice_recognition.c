@@ -1,6 +1,7 @@
 #include "voice_recognition.h"
 
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -24,6 +25,9 @@
 #define AFE_FETCH_WARNING_INTERVAL_MS      500U
 #define AFE_FETCH_TASK_STACK_SIZE        8192U
 #define AFE_FETCH_TASK_PRIORITY             4U
+#define MULTINET_ENABLE_NOTIFICATION       (1UL << 0)
+#define MULTINET_DISABLE_NOTIFICATION      (1UL << 1)
+#define MULTINET_CONTROL_TIMEOUT_MS         1000U
 
 #define INMP441_SAMPLE_MIN             (-8388608)
 #define INMP441_SAMPLE_MAX               8388607
@@ -41,10 +45,17 @@ static size_t s_feed_samples_filled;
 static size_t s_fetch_frame_samples;
 static TaskHandle_t s_fetch_task;
 static SemaphoreHandle_t s_fetch_stopped;
+static SemaphoreHandle_t s_multinet_control_done;
 static QueueHandle_t s_wake_event_queue;
 static volatile bool s_stop_fetch;
 static bool s_initialized;
-static bool s_local_ai_ready;
+static atomic_bool s_local_ai_ready;
+static bool s_multinet_enabled;
+
+static bool multinet_is_prepared(void)
+{
+    return atomic_load_explicit(&s_local_ai_ready, memory_order_acquire);
+}
 
 static void release_resources(void)
 {
@@ -61,13 +72,13 @@ static void release_resources(void)
     s_feed_samples_filled = 0U;
     s_fetch_frame_samples = 0U;
 
-    if (s_local_ai_ready) {
+    if (multinet_is_prepared()) {
+        atomic_store_explicit(&s_local_ai_ready, false, memory_order_release);
         esp_err_t err = local_ai_deinit();
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "Failed to release MultiNet: %s",
                      esp_err_to_name(err));
         }
-        s_local_ai_ready = false;
     }
 
     if (s_models != NULL) {
@@ -79,6 +90,10 @@ static void release_resources(void)
         vSemaphoreDelete(s_fetch_stopped);
         s_fetch_stopped = NULL;
     }
+    if (s_multinet_control_done != NULL) {
+        vSemaphoreDelete(s_multinet_control_done);
+        s_multinet_control_done = NULL;
+    }
 
     if (s_wake_event_queue != NULL) {
         vQueueDelete(s_wake_event_queue);
@@ -88,6 +103,44 @@ static void release_resources(void)
     s_fetch_task = NULL;
     s_stop_fetch = false;
     s_initialized = false;
+    s_multinet_enabled = false;
+}
+
+static void process_multinet_control_request(void)
+{
+    uint32_t notifications = 0U;
+    if (xTaskNotifyWait(0U,
+                        MULTINET_ENABLE_NOTIFICATION |
+                            MULTINET_DISABLE_NOTIFICATION,
+                        &notifications,
+                        0U) != pdTRUE) {
+        return;
+    }
+
+    if ((notifications & MULTINET_DISABLE_NOTIFICATION) != 0U) {
+        if (multinet_is_prepared()) {
+            esp_err_t err = local_ai_stop_command_listening();
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to stop MultiNet listening: %s",
+                         esp_err_to_name(err));
+            }
+        }
+        s_multinet_enabled = false;
+    } else if ((notifications & MULTINET_ENABLE_NOTIFICATION) != 0U) {
+        if (multinet_is_prepared()) {
+            esp_err_t err = local_ai_start_command_listening();
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to enable MultiNet listening: %s",
+                         esp_err_to_name(err));
+            } else {
+                s_multinet_enabled = true;
+            }
+        }
+    }
+
+    if (s_multinet_control_done != NULL) {
+        xSemaphoreGive(s_multinet_control_done);
+    }
 }
 
 static void afe_fetch_task(void *parameter)
@@ -98,6 +151,7 @@ static void afe_fetch_task(void *parameter)
     TickType_t last_fetch_warning_tick = 0;
 
     while (!s_stop_fetch) {
+        process_multinet_control_request();
         afe_fetch_result_t *result = s_afe_handle->fetch_with_delay(
             s_afe_data,
             pdMS_TO_TICKS(AFE_FETCH_TIMEOUT_MS));
@@ -144,7 +198,7 @@ static void afe_fetch_task(void *parameter)
 
                     if (event.wakenet_model_index == 1 &&
                         event.wake_word_index == 1 &&
-                        s_local_ai_ready) {
+                        multinet_is_prepared() && s_multinet_enabled) {
                         esp_err_t err = local_ai_start_command_listening();
                         if (err != ESP_OK) {
                             ESP_LOGW(TAG,
@@ -169,7 +223,8 @@ static void afe_fetch_task(void *parameter)
             continue;
         }
 
-        if (s_local_ai_ready && !wake_detection_frame) {
+        if (multinet_is_prepared() && s_multinet_enabled &&
+            !wake_detection_frame) {
             esp_err_t err = local_ai_process_audio_frame(
                 result->data,
                 s_fetch_frame_samples);
@@ -217,15 +272,6 @@ esp_err_t voice_recognition_init(void)
         ESP_LOGE(TAG, "Failed to create AFE configuration");
         release_resources();
         return ESP_ERR_NO_MEM;
-    }
-
-    esp_err_t local_ai_err = local_ai_init(s_models);
-    if (local_ai_err == ESP_OK) {
-        s_local_ai_ready = true;
-    } else {
-        ESP_LOGW(TAG,
-                 "MultiNet initialization failed; retaining WakeNet: %s",
-                 esp_err_to_name(local_ai_err));
     }
 
     afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
@@ -302,6 +348,13 @@ esp_err_t voice_recognition_init(void)
         return ESP_ERR_NO_MEM;
     }
 
+    s_multinet_control_done = xSemaphoreCreateBinary();
+    if (s_multinet_control_done == NULL) {
+        ESP_LOGE(TAG, "Failed to create MultiNet control semaphore");
+        release_resources();
+        return ESP_ERR_NO_MEM;
+    }
+
     s_wake_event_queue = xQueueCreate(WAKE_EVENT_QUEUE_LENGTH,
                                       sizeof(voice_wake_event_t));
     if (s_wake_event_queue == NULL) {
@@ -338,6 +391,48 @@ esp_err_t voice_recognition_init(void)
              "fetch frame %d samples",
              feed_samples,
              fetch_samples);
+    return ESP_OK;
+}
+
+esp_err_t voice_recognition_prepare_multinet(void)
+{
+    if (!s_initialized || s_models == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (multinet_is_prepared()) {
+        return ESP_OK;
+    }
+
+    esp_err_t err = local_ai_init(s_models);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to prepare MultiNet: %s",
+                 esp_err_to_name(err));
+        return err;
+    }
+
+    atomic_store_explicit(&s_local_ai_ready, true, memory_order_release);
+    return ESP_OK;
+}
+
+esp_err_t voice_recognition_set_multinet_enabled(bool enabled)
+{
+    if (!s_initialized || !multinet_is_prepared() || s_fetch_task == NULL ||
+        s_multinet_control_done == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    (void)xSemaphoreTake(s_multinet_control_done, 0U);
+    uint32_t notification = enabled ? MULTINET_ENABLE_NOTIFICATION :
+                                      MULTINET_DISABLE_NOTIFICATION;
+    if (xTaskNotify(s_fetch_task, notification, eSetBits) != pdPASS) {
+        return ESP_FAIL;
+    }
+
+    if (xSemaphoreTake(s_multinet_control_done,
+                       pdMS_TO_TICKS(MULTINET_CONTROL_TIMEOUT_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
     return ESP_OK;
 }
 
@@ -400,7 +495,7 @@ esp_err_t voice_recognition_get_command_event(voice_command_event_t *event,
     if (event == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!s_initialized || !s_local_ai_ready) {
+    if (!s_initialized || !multinet_is_prepared()) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -414,7 +509,7 @@ esp_err_t voice_recognition_get_command_event(voice_command_event_t *event,
 
 bool voice_recognition_multinet_ready(void)
 {
-    return s_initialized && s_local_ai_ready;
+    return s_initialized && multinet_is_prepared();
 }
 
 esp_err_t voice_recognition_deinit(void)

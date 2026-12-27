@@ -1,6 +1,8 @@
 #include "i2c_bus.h"
 
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #define I2C_BUS_PORT       I2C_NUM_0
 #define I2C_BUS_SDA_GPIO  GPIO_NUM_8
@@ -9,11 +11,18 @@
 static const char *TAG = "r2_i2c_bus";
 
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
+static SemaphoreHandle_t s_i2c_bus_mutex;
 
 esp_err_t i2c_bus_init(void)
 {
-    if (s_i2c_bus != NULL) {
+    if (s_i2c_bus != NULL || s_i2c_bus_mutex != NULL) {
         return ESP_ERR_INVALID_STATE;
+    }
+
+    s_i2c_bus_mutex = xSemaphoreCreateMutex();
+    if (s_i2c_bus_mutex == NULL) {
+        ESP_LOGE(TAG, "Failed to create shared I2C bus mutex");
+        return ESP_ERR_NO_MEM;
     }
 
     const i2c_master_bus_config_t bus_config = {
@@ -31,6 +40,8 @@ esp_err_t i2c_bus_init(void)
         ESP_LOGE(TAG, "I2C bus initialization failed: %s",
                  esp_err_to_name(err));
         s_i2c_bus = NULL;
+        vSemaphoreDelete(s_i2c_bus_mutex);
+        s_i2c_bus_mutex = NULL;
         return err;
     }
 
@@ -40,6 +51,33 @@ esp_err_t i2c_bus_init(void)
              I2C_BUS_PORT,
              I2C_BUS_SDA_GPIO,
              I2C_BUS_SCL_GPIO);
+
+    return ESP_OK;
+}
+
+esp_err_t i2c_bus_lock(uint32_t timeout_ms)
+{
+    if (s_i2c_bus_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    TickType_t timeout_ticks = pdMS_TO_TICKS(timeout_ms);
+    if (timeout_ms > 0U && timeout_ticks == 0U) {
+        timeout_ticks = 1U;
+    }
+    if (xSemaphoreTake(s_i2c_bus_mutex, timeout_ticks) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t i2c_bus_unlock(void)
+{
+    if (s_i2c_bus_mutex == NULL ||
+        xSemaphoreGive(s_i2c_bus_mutex) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
 
     return ESP_OK;
 }

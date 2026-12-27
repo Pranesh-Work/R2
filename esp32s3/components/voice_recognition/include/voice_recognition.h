@@ -24,6 +24,12 @@ esp_err_t voice_recognition_init(void);
  */
 esp_err_t voice_recognition_process_samples(const int32_t *samples,
                                             size_t sample_count);
+/*
+ * Load and prepare MultiNet outside the AFE fetch task after WakeNet
+ * activation.
+ */
+esp_err_t voice_recognition_prepare_multinet(void);
+esp_err_t voice_recognition_set_multinet_enabled(bool enabled);
 
 /*
  * Receive a WakeNet event. Returns ESP_ERR_TIMEOUT when no event is available.
@@ -38,7 +44,7 @@ esp_err_t voice_recognition_get_wake_event(voice_wake_event_t *event,
 esp_err_t voice_recognition_get_command_event(voice_command_event_t *event,
                                               uint32_t timeout_ms);
 
-/* Report whether MultiNet initialized successfully alongside WakeNet. */
+/* Report whether MultiNet has been prepared successfully. */
 bool voice_recognition_multinet_ready(void);
 
 /* Stop the AFE fetch task and release AFE/model resources. */

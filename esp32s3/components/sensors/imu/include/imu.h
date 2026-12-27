@@ -15,4 +15,5 @@ typedef struct {
 } imu_data_t;
 
 esp_err_t imu_init(void);
+esp_err_t imu_deinit(void);
 esp_err_t imu_read(imu_data_t *data);

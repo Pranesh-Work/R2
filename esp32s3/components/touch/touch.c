@@ -50,3 +50,21 @@ esp_err_t touch_read(bool *is_touched)
     *is_touched = gpio_get_level(TOUCH_GPIO) == TTP223_ACTIVE_LEVEL;
     return ESP_OK;
 }
+
+esp_err_t touch_deinit(void)
+{
+    if (!s_initialized) {
+        return ESP_OK;
+    }
+
+    esp_err_t err = gpio_reset_pin(TOUCH_GPIO);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to reset touch input GPIO %d: %s",
+                 TOUCH_GPIO, esp_err_to_name(err));
+        return err;
+    }
+
+    s_initialized = false;
+    ESP_LOGI(TAG, "TTP223 touch input deinitialized");
+    return ESP_OK;
+}

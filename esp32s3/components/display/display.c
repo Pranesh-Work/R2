@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <math.h>
 
@@ -43,6 +44,8 @@ static bool s_display_powered;
 static bool s_frame_pending;
 static bool s_dizzy_active;
 static TickType_t s_dizzy_started_tick;
+static atomic_bool s_updates_enabled = ATOMIC_VAR_INIT(true);
+static atomic_bool s_force_refresh;
 
 typedef enum {
     BLINK_STATE_WAITING,
@@ -60,16 +63,42 @@ static TickType_t s_blink_last_frame_tick;
 static TickType_t s_blink_next_action_tick;
 static bool s_blink_repeat_after_current;
 
+static esp_err_t oled_transmit_unlocked(const uint8_t *buffer, size_t size)
+{
+    return i2c_master_transmit(s_oled,
+                               buffer,
+                               size,
+                               OLED_TRANSFER_TIMEOUT_MS);
+}
+
+static esp_err_t oled_transmit(const uint8_t *buffer, size_t size)
+{
+    esp_err_t err = i2c_bus_lock(OLED_TRANSFER_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = oled_transmit_unlocked(buffer, size);
+    esp_err_t unlock_err = i2c_bus_unlock();
+    return (err != ESP_OK) ? err : unlock_err;
+}
+
+static esp_err_t send_command_unlocked(uint8_t command)
+{
+    const uint8_t packet[] = {0x00, command};
+    return oled_transmit_unlocked(packet, sizeof(packet));
+}
+
 static esp_err_t send_command(uint8_t command)
 {
     const uint8_t packet[] = {0x00, command};
-    return i2c_master_transmit(s_oled, packet, sizeof(packet), OLED_TRANSFER_TIMEOUT_MS);
+    return oled_transmit(packet, sizeof(packet));
 }
 
 static esp_err_t send_command_with_parameter(uint8_t command, uint8_t parameter)
 {
     const uint8_t packet[] = {0x00, command, parameter};
-    return i2c_master_transmit(s_oled, packet, sizeof(packet), OLED_TRANSFER_TIMEOUT_MS);
+    return oled_transmit(packet, sizeof(packet));
 }
 
 static esp_err_t initialize_controller(void)
@@ -121,17 +150,17 @@ static esp_err_t initialize_controller(void)
 static esp_err_t set_page_and_column(uint8_t page)
 {
     const uint8_t column = OLED_COLUMN_OFFSET;
-    esp_err_t err = send_command((uint8_t)(0xB0 | page));
+    esp_err_t err = send_command_unlocked((uint8_t)(0xB0 | page));
     if (err != ESP_OK) {
         return err;
     }
 
-    err = send_command((uint8_t)(0x00 | (column & 0x0F)));
+    err = send_command_unlocked((uint8_t)(0x00 | (column & 0x0F)));
     if (err != ESP_OK) {
         return err;
     }
 
-    return send_command((uint8_t)(0x10 | ((column >> 4) & 0x0F)));
+    return send_command_unlocked((uint8_t)(0x10 | ((column >> 4) & 0x0F)));
 }
 
 static esp_err_t flush_framebuffer(const uint8_t *framebuffer)
@@ -140,21 +169,29 @@ static esp_err_t flush_framebuffer(const uint8_t *framebuffer)
     page_data[0] = 0x40;
 
     for (uint8_t page = 0; page < OLED_PAGE_COUNT; page++) {
-        esp_err_t err = set_page_and_column(page);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed setting OLED page %u: %s", page, esp_err_to_name(err));
-            return err;
-        }
-
         for (uint8_t column = 0; column < OLED_WIDTH; column++) {
             page_data[column + 1] = framebuffer[(page * OLED_WIDTH) + column];
         }
 
-        err = i2c_master_transmit(s_oled, page_data, sizeof(page_data),
-                                  OLED_TRANSFER_TIMEOUT_MS);
+        esp_err_t err = i2c_bus_lock(OLED_TRANSFER_TIMEOUT_MS);
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed writing OLED page %u: %s", page, esp_err_to_name(err));
             return err;
+        }
+
+        if (!atomic_load_explicit(&s_updates_enabled, memory_order_acquire)) {
+            return i2c_bus_unlock();
+        }
+
+        err = set_page_and_column(page);
+        if (err == ESP_OK) {
+            err = oled_transmit_unlocked(page_data, sizeof(page_data));
+        }
+        esp_err_t unlock_err = i2c_bus_unlock();
+        if (err != ESP_OK) {
+            return err;
+        }
+        if (unlock_err != ESP_OK) {
+            return unlock_err;
         }
     }
 
@@ -709,11 +746,18 @@ esp_err_t display_init(void)
     }
 
     /* Verify that the OLED responds on the shared bus. */
-    err = i2c_master_probe(
-        s_i2c_bus,
-        OLED_I2C_ADDRESS,
-        OLED_TRANSFER_TIMEOUT_MS
-    );
+    err = i2c_bus_lock(OLED_TRANSFER_TIMEOUT_MS);
+    if (err == ESP_OK) {
+        err = i2c_master_probe(
+            s_i2c_bus,
+            OLED_I2C_ADDRESS,
+            OLED_TRANSFER_TIMEOUT_MS
+        );
+        esp_err_t unlock_err = i2c_bus_unlock();
+        if (err == ESP_OK) {
+            err = unlock_err;
+        }
+    }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "No I2C ACK from OLED at 0x%02X: %s",
                  OLED_I2C_ADDRESS, esp_err_to_name(err));
@@ -735,6 +779,8 @@ esp_err_t display_init(void)
     s_standard_blink_active = false;
     s_dizzy_active = false;
     s_frame_pending = true;
+    atomic_store_explicit(&s_updates_enabled, true, memory_order_release);
+    atomic_store_explicit(&s_force_refresh, false, memory_order_release);
 
     return ESP_OK;
 }
@@ -763,6 +809,25 @@ esp_err_t display_set_power(bool enabled)
     }
 
     return ESP_OK;
+}
+
+esp_err_t display_set_updates_enabled(bool enabled)
+{
+    if (s_oled == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = i2c_bus_lock(OLED_TRANSFER_TIMEOUT_MS);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    atomic_store_explicit(&s_updates_enabled, enabled, memory_order_release);
+    if (enabled) {
+        atomic_store_explicit(&s_force_refresh, true, memory_order_release);
+    }
+
+    return i2c_bus_unlock();
 }
 
 esp_err_t display_show_test_pattern(void)
@@ -844,8 +909,15 @@ esp_err_t display_update(void)
     if (s_oled == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (!s_display_powered) {
+    if (!s_display_powered ||
+        !atomic_load_explicit(&s_updates_enabled, memory_order_acquire)) {
         return ESP_OK;
+    }
+    if (atomic_exchange_explicit(&s_force_refresh,
+                                 false,
+                                 memory_order_acq_rel)) {
+        s_frame_pending = true;
+        s_last_frame_tick = 0;
     }
 
     TickType_t now = xTaskGetTickCount();
