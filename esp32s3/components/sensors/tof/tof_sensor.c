@@ -23,7 +23,6 @@
 #define TOF_POLL_INTERVAL_MS          20U
 #define TOF_NO_DATA_TIMEOUT_MS      5000U
 #define TOF_MAX_CONSECUTIVE_ERRORS    10U
-#define TOF_MAX_VALID_DISTANCE_MM  4000
 #define TOF_TASK_STACK_SIZE         4096U
 #define TOF_TASK_PRIORITY              1
 #define TOF_STOP_NOTIFICATION          1U
@@ -43,6 +42,14 @@ static SemaphoreHandle_t s_control_mutex;
 static tof_sensor_snapshot_t s_latest_snapshot;
 static bool s_snapshot_available;
 static esp_err_t s_ranging_start_result;
+
+bool tof_sensor_measurement_is_valid(uint8_t target_status,
+                                     int16_t distance_mm)
+{
+    return (target_status == 5U || target_status == 9U) &&
+           distance_mm > 0 &&
+           distance_mm <= TOF_SENSOR_MAX_VALID_DISTANCE_MM;
+}
 
 static int tof_platform_timeout_ms(void)
 {
@@ -401,13 +408,8 @@ static void tof_log_measurement(const VL53L5CX_ResultsData *results)
                 zone * VL53L5CX_NB_TARGET_PER_ZONE;
             uint8_t target_status = results->target_status[result_index];
             int16_t distance_mm = results->distance_mm[result_index];
-            bool valid_status =
-                (target_status == 5U) || (target_status == 9U);
-            bool valid_distance =
-                (distance_mm > 0) &&
-                (distance_mm <= TOF_MAX_VALID_DISTANCE_MM);
-
-            if (valid_status && valid_distance) {
+            if (tof_sensor_measurement_is_valid(target_status,
+                                                distance_mm)) {
                 int written = snprintf(row_text + used,
                                        sizeof(row_text) - used,
                                        "%5d ",

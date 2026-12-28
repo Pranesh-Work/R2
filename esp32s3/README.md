@@ -53,6 +53,10 @@ obstacle detector. The detector classifies zones at or below 500 mm and
 reports nearest valid distance, region distances, and obstacle states. Array
 columns are grouped as LEFT (0-2), CENTER (3-4), and RIGHT (5-7); physical
 left/right orientation still requires confirmation on the assembled robot.
+The ACTIVE-mode spatial-analysis component uses that same snapshot to maintain
+an 8x8 FREE/OCCUPIED/INVALID grid (500 mm default threshold), counts occupancy
+by region, and logs the grid only when its classification changes. It does not
+read the sensor directly or create another ranging task.
 
 The INMP441 uses 16 kHz, mono, 32-bit I2S slots containing signed 24-bit
 samples. The audio-input component converts the existing signed samples to

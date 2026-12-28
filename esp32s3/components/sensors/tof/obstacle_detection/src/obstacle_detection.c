@@ -72,8 +72,7 @@ esp_err_t obstacle_detection_process(void)
         uint8_t target_status = snapshot.target_status[zone];
         int16_t distance_mm = snapshot.distance_mm[zone];
 
-        if ((target_status != 5U && target_status != 9U) ||
-            distance_mm <= 0 || distance_mm > 4000) {
+        if (!tof_sensor_measurement_is_valid(target_status, distance_mm)) {
             continue;
         }
 

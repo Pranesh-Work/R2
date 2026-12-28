@@ -5,6 +5,7 @@
 #include "touch.h"
 #include "tof_sensor.h"
 #include "obstacle_detection.h"
+#include "spatial_analysis.h"
 #include "voice_recognition.h"
 
 #include <math.h>
@@ -673,6 +674,7 @@ void app_main(void)
     bool imu_ready = false;
     bool touch_ready = false;
     bool tof_ready = false;
+    bool spatial_analysis_ready = false;
     bool wake_after_deactivation = false;
     bool peripherals_deactivated = false;
     bool obstacle_state_known = false;
@@ -779,6 +781,20 @@ void app_main(void)
                 touch_ready = peripheral_event.touch_ready;
                 tof_ready = peripheral_event.tof_ready;
                 s_operating_state = R2_STATE_ACTIVE;
+                if (tof_ready) {
+                    const spatial_analysis_config_t spatial_config = {
+                        .occupancy_threshold_mm =
+                            SPATIAL_ANALYSIS_DEFAULT_OCCUPANCY_THRESHOLD_MM,
+                    };
+                    esp_err_t spatial_err =
+                        spatial_analysis_init(&spatial_config);
+                    spatial_analysis_ready = spatial_err == ESP_OK;
+                    if (!spatial_analysis_ready) {
+                        ESP_LOGE(TAG,
+                                 "Spatial analysis initialization failed: %s",
+                                 esp_err_to_name(spatial_err));
+                    }
+                }
                 ESP_LOGI("R2_STATE", "ACTIVE MODE");
                 if (s_voice_recognition_ready &&
                     voice_recognition_multinet_ready()) {
@@ -793,6 +809,15 @@ void app_main(void)
             } else if (peripheral_event.kind == PERIPHERAL_EVENT_STANDBY &&
                        s_operating_state == R2_STATE_DEACTIVATING) {
                 if (peripheral_event.peripherals_off) {
+                    if (spatial_analysis_ready) {
+                        esp_err_t spatial_err = spatial_analysis_deinit();
+                        if (spatial_err != ESP_OK) {
+                            ESP_LOGE(TAG,
+                                     "Spatial analysis shutdown failed: %s",
+                                     esp_err_to_name(spatial_err));
+                        }
+                        spatial_analysis_ready = false;
+                    }
                     imu_ready = false;
                     touch_ready = false;
                     tof_ready = false;
@@ -907,6 +932,16 @@ void app_main(void)
             } else if (obstacle_err != ESP_ERR_NOT_FOUND) {
                 ESP_LOGW(TAG, "Obstacle frame processing failed: %s",
                          esp_err_to_name(obstacle_err));
+            }
+        }
+
+        if (s_operating_state == R2_STATE_ACTIVE &&
+            tof_ready && spatial_analysis_ready) {
+            esp_err_t spatial_err = spatial_analysis_process();
+            if (spatial_err != ESP_OK &&
+                spatial_err != ESP_ERR_NOT_FOUND) {
+                ESP_LOGW(TAG, "Spatial analysis frame failed: %s",
+                         esp_err_to_name(spatial_err));
             }
         }
 
