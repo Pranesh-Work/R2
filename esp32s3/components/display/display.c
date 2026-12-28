@@ -866,6 +866,19 @@ esp_err_t display_set_emotion(display_emotion_t emotion)
     return ESP_OK;
 }
 
+esp_err_t display_get_emotion(display_emotion_t *emotion)
+{
+    if (emotion == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_oled == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    *emotion = s_emotion;
+    return ESP_OK;
+}
+
 esp_err_t display_start_dizzy_animation(void)
 {
     if (s_oled == NULL) {

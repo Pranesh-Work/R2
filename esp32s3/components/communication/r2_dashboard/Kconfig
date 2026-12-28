@@ -1,0 +1,15 @@
+menu "R2 Wi-Fi dashboard"
+
+config R2_WIFI_HOTSPOT_SSID
+    string "Mobile hotspot SSID"
+    default ""
+    help
+        SSID of the mobile hotspot used by the laptop and R2.
+
+config R2_WIFI_HOTSPOT_PASSWORD
+    string "Mobile hotspot password"
+    default ""
+    help
+        Password for the mobile hotspot. Stored in the local sdkconfig file.
+
+endmenu

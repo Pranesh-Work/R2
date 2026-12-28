@@ -1,7 +1,6 @@
 #include "tof_sensor.h"
 
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "driver/i2c_master.h"
@@ -216,8 +215,18 @@ static int32_t tof_platform_get_tick(void)
     return (int32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
 }
 
-static void tof_release_resources(void)
+static esp_err_t tof_release_resources(void)
 {
+    if (s_i2c_device != NULL) {
+        esp_err_t err = i2c_master_bus_rm_device(s_i2c_device);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to remove VL53L5CX I2C device: %s",
+                     esp_err_to_name(err));
+            return err;
+        }
+        s_i2c_device = NULL;
+    }
+
     if (s_task_done != NULL) {
         vSemaphoreDelete(s_task_done);
         s_task_done = NULL;
@@ -231,20 +240,11 @@ static void tof_release_resources(void)
         s_control_mutex = NULL;
     }
 
-    if (s_i2c_device != NULL) {
-        esp_err_t err = i2c_master_bus_rm_device(s_i2c_device);
-        if (err == ESP_OK) {
-            s_i2c_device = NULL;
-        } else {
-            ESP_LOGE(TAG, "Failed to remove I2C device after initialization failure: %s",
-                     esp_err_to_name(err));
-        }
-    }
-
     if (s_sensor != NULL) {
         heap_caps_free(s_sensor);
         s_sensor = NULL;
     }
+    return ESP_OK;
 }
 
 static esp_err_t tof_check_uld_status(const char *operation, uint8_t status)
@@ -261,7 +261,8 @@ static esp_err_t tof_check_uld_status(const char *operation, uint8_t status)
 esp_err_t tof_sensor_init(void)
 {
     if (s_initialization_attempted) {
-        ESP_LOGW(TAG, "Initialization may only be attempted once per boot");
+        ESP_LOGW(TAG,
+                 "Initialization already attempted; deinitialize before retrying");
         return ESP_ERR_INVALID_STATE;
     }
     s_initialization_attempted = true;
@@ -378,68 +379,43 @@ esp_err_t tof_sensor_init(void)
     return ESP_OK;
 
 initialization_failed:
-    tof_release_resources();
+    if (tof_release_resources() != ESP_OK) {
+        ESP_LOGE(TAG, "VL53L5CX initialization cleanup was incomplete");
+    }
     if (s_i2c_device == NULL) {
         s_initialization_attempted = false;
     }
     return err;
 }
 
+esp_err_t tof_sensor_deinit(void)
+{
+    if (s_initialized) {
+        esp_err_t err = tof_sensor_stop_ranging();
+        if (err != ESP_OK) {
+            return err;
+        }
+    } else if (s_ranging_task != NULL || s_ranging_active) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = tof_release_resources();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    s_initialized = false;
+    s_initialization_attempted = false;
+    s_ranging_active = false;
+    s_snapshot_available = false;
+    s_latest_snapshot = (tof_sensor_snapshot_t){0};
+    ESP_LOGI(TAG, "VL53L5CX deinitialized");
+    return ESP_OK;
+}
+
 bool tof_sensor_is_initialized(void)
 {
     return s_initialized;
-}
-
-static void tof_log_measurement(const VL53L5CX_ResultsData *results)
-{
-    unsigned int valid_zones = 0U;
-    int16_t nearest_distance_mm = INT16_MAX;
-
-    ESP_LOGI(TAG, "Measurement update (8x8, distances in mm)");
-    ESP_LOGI(TAG, "       COL0  COL1  COL2  COL3  COL4  COL5  COL6  COL7");
-
-    for (unsigned int row = 0U; row < 8U; ++row) {
-        char row_text[8U * 7U + 1U] = {0};
-        size_t used = 0U;
-
-        for (unsigned int column = 0U; column < 8U; ++column) {
-            unsigned int zone = (row * 8U) + column;
-            unsigned int result_index =
-                zone * VL53L5CX_NB_TARGET_PER_ZONE;
-            uint8_t target_status = results->target_status[result_index];
-            int16_t distance_mm = results->distance_mm[result_index];
-            if (tof_sensor_measurement_is_valid(target_status,
-                                                distance_mm)) {
-                int written = snprintf(row_text + used,
-                                       sizeof(row_text) - used,
-                                       "%5d ",
-                                       (int)distance_mm);
-                if (written > 0) {
-                    used += (size_t)written;
-                }
-                ++valid_zones;
-                if (distance_mm < nearest_distance_mm) {
-                    nearest_distance_mm = distance_mm;
-                }
-            } else {
-                int written = snprintf(row_text + used,
-                                       sizeof(row_text) - used,
-                                       " ---- ");
-                if (written > 0) {
-                    used += (size_t)written;
-                }
-            }
-        }
-
-        ESP_LOGI(TAG, "ROW%u %s", row, row_text);
-    }
-
-    if (valid_zones > 0U) {
-        ESP_LOGI(TAG, "Nearest valid distance: %d mm; valid zones: %u/64",
-                 (int)nearest_distance_mm, valid_zones);
-    } else {
-        ESP_LOGI(TAG, "Nearest valid distance: none; valid zones: 0/64");
-    }
 }
 
 static void tof_ranging_task(void *argument)
@@ -565,7 +541,6 @@ static void tof_ranging_task(void *argument)
             xSemaphoreGive(s_control_mutex);
         }
 
-        tof_log_measurement(&results);
         vTaskDelay(pdMS_TO_TICKS(TOF_POLL_INTERVAL_MS));
     }
 
@@ -584,10 +559,10 @@ task_finished:
         xSemaphoreTake(s_control_mutex, portMAX_DELAY);
         s_ranging_active = false;
         s_ranging_task = NULL;
+        xSemaphoreGive(s_control_mutex);
         if (s_task_done != NULL) {
             xSemaphoreGive(s_task_done);
         }
-        xSemaphoreGive(s_control_mutex);
     } else {
         s_ranging_active = false;
         s_ranging_task = NULL;

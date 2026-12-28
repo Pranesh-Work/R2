@@ -27,6 +27,7 @@
 #define AFE_FETCH_TASK_PRIORITY             4U
 #define MULTINET_ENABLE_NOTIFICATION       (1UL << 0)
 #define MULTINET_DISABLE_NOTIFICATION      (1UL << 1)
+#define MULTINET_RELEASE_NOTIFICATION      (1UL << 2)
 #define MULTINET_CONTROL_TIMEOUT_MS         1000U
 
 #define INMP441_SAMPLE_MIN             (-8388608)
@@ -50,7 +51,9 @@ static QueueHandle_t s_wake_event_queue;
 static volatile bool s_stop_fetch;
 static bool s_initialized;
 static atomic_bool s_local_ai_ready;
+static atomic_bool s_multinet_release_pending;
 static bool s_multinet_enabled;
+static esp_err_t s_multinet_control_result;
 
 static bool multinet_is_prepared(void)
 {
@@ -104,6 +107,9 @@ static void release_resources(void)
     s_stop_fetch = false;
     s_initialized = false;
     s_multinet_enabled = false;
+    atomic_store_explicit(&s_multinet_release_pending,
+                          false,
+                          memory_order_release);
 }
 
 static void process_multinet_control_request(void)
@@ -111,33 +117,63 @@ static void process_multinet_control_request(void)
     uint32_t notifications = 0U;
     if (xTaskNotifyWait(0U,
                         MULTINET_ENABLE_NOTIFICATION |
-                            MULTINET_DISABLE_NOTIFICATION,
+                            MULTINET_DISABLE_NOTIFICATION |
+                            MULTINET_RELEASE_NOTIFICATION,
                         &notifications,
                         0U) != pdTRUE) {
         return;
     }
 
-    if ((notifications & MULTINET_DISABLE_NOTIFICATION) != 0U) {
+    esp_err_t control_result = ESP_OK;
+    if ((notifications & MULTINET_RELEASE_NOTIFICATION) != 0U) {
         if (multinet_is_prepared()) {
-            esp_err_t err = local_ai_stop_command_listening();
-            if (err != ESP_OK) {
+            if (s_multinet_enabled) {
+                esp_err_t stop_err = local_ai_stop_command_listening();
+                if (stop_err != ESP_OK) {
+                    ESP_LOGW(TAG, "Could not stop MultiNet before release: %s",
+                             esp_err_to_name(stop_err));
+                }
+            }
+            s_multinet_enabled = false;
+            atomic_store_explicit(&s_local_ai_ready,
+                                  false,
+                                  memory_order_release);
+            control_result = local_ai_deinit();
+            if (control_result != ESP_OK) {
+                atomic_store_explicit(&s_local_ai_ready,
+                                      true,
+                                      memory_order_release);
+                ESP_LOGE(TAG, "Failed to release MultiNet: %s",
+                         esp_err_to_name(control_result));
+            }
+        }
+    } else if ((notifications & MULTINET_DISABLE_NOTIFICATION) != 0U) {
+        if (multinet_is_prepared() && s_multinet_enabled) {
+            control_result = local_ai_stop_command_listening();
+            if (control_result != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to stop MultiNet listening: %s",
-                         esp_err_to_name(err));
+                         esp_err_to_name(control_result));
             }
         }
         s_multinet_enabled = false;
     } else if ((notifications & MULTINET_ENABLE_NOTIFICATION) != 0U) {
         if (multinet_is_prepared()) {
-            esp_err_t err = local_ai_start_command_listening();
-            if (err != ESP_OK) {
+            control_result = local_ai_start_command_listening();
+            if (control_result != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to enable MultiNet listening: %s",
-                         esp_err_to_name(err));
+                         esp_err_to_name(control_result));
             } else {
                 s_multinet_enabled = true;
             }
         }
     }
 
+    s_multinet_control_result = control_result;
+    if ((notifications & MULTINET_RELEASE_NOTIFICATION) != 0U) {
+        atomic_store_explicit(&s_multinet_release_pending,
+                              false,
+                              memory_order_release);
+    }
     if (s_multinet_control_done != NULL) {
         xSemaphoreGive(s_multinet_control_done);
     }
@@ -433,7 +469,42 @@ esp_err_t voice_recognition_set_multinet_enabled(bool enabled)
         return ESP_ERR_TIMEOUT;
     }
 
-    return ESP_OK;
+    return s_multinet_control_result;
+}
+
+esp_err_t voice_recognition_release_multinet(void)
+{
+    if (!s_initialized || s_fetch_task == NULL ||
+        s_multinet_control_done == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    bool release_pending = atomic_load_explicit(&s_multinet_release_pending,
+                                               memory_order_acquire);
+    if (!multinet_is_prepared() && !release_pending) {
+        return ESP_OK;
+    }
+
+    if (!release_pending) {
+        (void)xSemaphoreTake(s_multinet_control_done, 0U);
+        atomic_store_explicit(&s_multinet_release_pending,
+                              true,
+                              memory_order_release);
+        if (xTaskNotify(s_fetch_task,
+                        MULTINET_RELEASE_NOTIFICATION,
+                        eSetBits) != pdPASS) {
+            atomic_store_explicit(&s_multinet_release_pending,
+                                  false,
+                                  memory_order_release);
+            return ESP_FAIL;
+        }
+    }
+
+    if (xSemaphoreTake(s_multinet_control_done,
+                       pdMS_TO_TICKS(MULTINET_CONTROL_TIMEOUT_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    return s_multinet_control_result;
 }
 
 esp_err_t voice_recognition_process_samples(const int32_t *samples,

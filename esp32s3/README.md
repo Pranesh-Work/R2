@@ -12,6 +12,8 @@ pinned through the Component Manager manifest and lockfile.
 - INMP441 microphone capture and ESP-SR AFE/WakeNet processing.
 - WakeNet-controlled standby/active peripheral lifecycle.
 - VL53L5CX 8x8 ranging at 5 Hz with directional obstacle awareness.
+- Wi-Fi STA dashboard with WebSocket status, occupancy, and IMU telemetry.
+- Voice-controlled motion monitoring mode.
 - WakeNet model `wn10_hiesp`, which recognizes the temporary phrase
   "Hi, ESP". Detection events are logged by the AFE task and handled in the
   application loop.
@@ -42,21 +44,46 @@ share ground with the ESP32-S3, and use suitable external I2C pull-ups.
 ## Runtime behavior
 
 At boot the application initializes the shared I2C bus and OLED controller
-(left powered off), then starts microphone capture and WakeNet. BMI323, touch
-processing, and ToF ranging activate asynchronously after WakeNet detects
-"Hi, ESP". `GO TO SLEEP` returns the peripherals to standby while microphone
-capture and WakeNet continue. The microphone capture task is the only reader
-of the I2S channel.
+(left powered off), then starts microphone capture, WakeNet, and the Wi-Fi
+dashboard. Touch, BMI323, VL53L5CX, spatial analysis, and MultiNet resources
+are inactive in standby. WakeNet detection of "Hi, ESP" powers the OLED,
+initializes touch, and prepares/enables MultiNet; BMI323 and ToF remain
+uninitialized in normal ACTIVE mode. The microphone capture task is the only
+reader of the I2S channel.
 
 When ToF is active, its reader publishes a locked 64-zone snapshot for the
 obstacle detector. The detector classifies zones at or below 500 mm and
-reports nearest valid distance, region distances, and obstacle states. Array
+maintains nearest valid distance, region distances, and obstacle states. Array
 columns are grouped as LEFT (0-2), CENTER (3-4), and RIGHT (5-7); physical
 left/right orientation still requires confirmation on the assembled robot.
 The ACTIVE-mode spatial-analysis component uses that same snapshot to maintain
 an 8x8 FREE/OCCUPIED/INVALID grid (500 mm default threshold), counts occupancy
-by region, and logs the grid only when its classification changes. It does not
-read the sensor directly or create another ranging task.
+by region, and does not print sensor readings or the occupancy grid to the
+terminal. It does not read the sensor directly or create another ranging task.
+IMU and ToF telemetry remain available through the web dashboard.
+
+The Wi-Fi dashboard connects to a configured mobile hotspot in STA mode and
+remains available in standby. To configure it, run `idf.py menuconfig`, open
+**R2 Wi-Fi dashboard**, and enter the hotspot SSID and password. These values
+are stored in the local `sdkconfig`; do not commit that file or place hotspot
+credentials in source. If the SSID is empty or the hotspot is unavailable, the
+local robot behavior continues without the dashboard. On successful DHCP, the
+serial log prints the dashboard URL; open that `http://<IP>/` address from the
+laptop connected to the same hotspot.
+
+The added MultiNet commands are ID 13 `MOTION MODE ON` and ID 14
+`MOTION MODE OFF`; IDs 1–12, including ID 12 `ENJOY`, remain unchanged. Only
+`MOTION MODE ON` initializes the BMI323, uploads/configures the VL53L5CX
+firmware, starts 5 Hz ranging, and initializes spatial analysis. The OLED,
+touch, microphone, WakeNet, MultiNet, and Wi-Fi stay enabled. The dashboard
+receives IMU updates at about 10 Hz and each new ToF frame at the sensor's
+5 Hz rate. `MOTION MODE OFF` safely stops and deinitializes the ToF and BMI323,
+deinitializes spatial analysis, clears dashboard sensor readings, and returns
+to normal ACTIVE mode without disabling touch, the OLED, or MultiNet. `GO TO
+SLEEP` works from normal ACTIVE or motion mode, stops any motion sensors,
+releases MultiNet resources, disables touch, runs the existing four-second
+sleep animation, and returns to standby while microphone capture, WakeNet, and
+Wi-Fi remain operational.
 
 The INMP441 uses 16 kHz, mono, 32-bit I2S slots containing signed 24-bit
 samples. The audio-input component converts the existing signed samples to

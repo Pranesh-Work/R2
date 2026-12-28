@@ -19,6 +19,7 @@ bool tof_sensor_measurement_is_valid(uint8_t target_status,
                                      int16_t distance_mm);
 
 esp_err_t tof_sensor_init(void);
+esp_err_t tof_sensor_deinit(void);
 bool tof_sensor_is_initialized(void);
 esp_err_t tof_sensor_start_ranging(void);
 esp_err_t tof_sensor_stop_ranging(void);

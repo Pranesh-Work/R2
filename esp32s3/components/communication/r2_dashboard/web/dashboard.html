@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>R2 Monitor</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.45 system-ui, sans-serif; background: #10161d; color: #e7edf4; }
+    * { box-sizing: border-box; }
+    body { margin: 0 auto; max-width: 1120px; padding: 24px; }
+    h1 { margin: 0; font-size: 1.65rem; }
+    h2 { margin: 0 0 14px; font-size: 1.05rem; }
+    .top, .card { border: 1px solid #2b3948; border-radius: 12px; background: #18212b; }
+    .top { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 18px 20px; margin-bottom: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .card { padding: 18px; min-width: 0; }
+    .status { font-size: 1.2rem; font-weight: 700; }
+    .muted, .meta { color: #9eacba; }
+    .meta { display: flex; flex-wrap: wrap; gap: 12px 20px; margin-top: 8px; }
+    .pill { border: 1px solid #415466; border-radius: 999px; padding: 5px 10px; white-space: nowrap; }
+    .connected { color: #78e0a1; }
+    .disconnected { color: #ff9a91; }
+    .occupancy { display: grid; grid-template-columns: repeat(8, 1fr); gap: 5px; max-width: 440px; }
+    .cell { aspect-ratio: 1; display: grid; place-items: center; border-radius: 4px; background: #33404d; font-weight: 700; }
+    .cell.occupied { background: #d26952; color: white; }
+    .cell.free { background: #2f7863; color: white; }
+    .cell.invalid { background: #485361; color: #c4ccd4; }
+    .stats, .axes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 14px; }
+    .stat { background: #111820; border-radius: 7px; padding: 9px; }
+    .stat b { display: block; font-size: 1.08rem; }
+    .imu-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .axis { display: flex; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
+    canvas { width: 100%; height: 170px; background: #111820; border-radius: 7px; margin-top: 10px; }
+    .wide { grid-column: 1 / -1; }
+    @media (max-width: 720px) { body { padding: 12px; } .grid { grid-template-columns: 1fr; } .wide { grid-column: auto; } .top { align-items: flex-start; flex-direction: column; } }
+  </style>
+</head>
+<body>
+  <header class="top">
+    <div><h1>R2 Sensor Monitor</h1><div id="robotStatus" class="status">Connecting to R2…</div></div>
+    <div>
+      <div id="wsStatus" class="pill disconnected">WebSocket disconnected</div>
+      <div id="netInfo" class="meta">Wi-Fi: unknown · IP: unavailable</div>
+    </div>
+  </header>
+  <main class="grid">
+    <section class="card">
+      <h2>ToF occupancy · row-major 8×8</h2>
+      <div id="occupancy" class="occupancy" aria-label="ToF occupancy grid"></div>
+      <div id="tofMessage" class="muted">No sensor data – Motion Monitoring OFF</div>
+      <div class="stats">
+        <div class="stat"><span>Occupied</span><b id="occupied">—</b></div>
+        <div class="stat"><span>Free</span><b id="free">—</b></div>
+        <div class="stat"><span>Invalid</span><b id="invalid">—</b></div>
+        <div class="stat"><span>Occupancy</span><b id="percentage">—</b></div>
+        <div class="stat"><span>Nearest valid</span><b id="nearest">—</b></div>
+        <div class="stat"><span>Frame</span><b id="frame">—</b></div>
+      </div>
+      <div id="regions" class="meta">LEFT — · CENTER — · RIGHT —</div>
+    </section>
+    <section class="card">
+      <h2>IMU readings</h2>
+      <div id="imuMessage" class="muted">No sensor data – Motion Monitoring OFF</div>
+      <div class="imu-row">
+        <div><div class="muted">Accelerometer (g)</div><div id="accel"></div></div>
+        <div><div class="muted">Gyroscope (°/s)</div><div id="gyro"></div></div>
+      </div>
+      <div class="meta"><span id="shake">Shake/dizziness: —</span><span id="imuSeq">Sample: —</span></div>
+      <canvas id="chart" width="720" height="170" aria-label="Rolling IMU chart"></canvas>
+      <div class="muted">Accelerometer axes, rolling 10-second window</div>
+    </section>
+    <section class="card wide">
+      <h2>Monitoring connection</h2>
+      <div class="meta">
+        <span id="wifiStatus">Wi-Fi: unavailable</span>
+        <span id="ipAddress">ESP32 IP: unavailable</span>
+        <span id="lastReceived">Last received: —</span>
+        <span id="monitorMode">Monitoring mode: —</span>
+      </div>
+    </section>
+  </main>
+  <script>
+    "use strict";
+    const $ = (id) => document.getElementById(id);
+    const grid = $("occupancy");
+    const cells = Array.from({ length: 64 }, () => {
+      const cell = document.createElement("div");
+      cell.className = "cell invalid";
+      cell.textContent = "?";
+      grid.appendChild(cell);
+      return cell;
+    });
+    const history = [];
+    let socket;
+    let reconnectDelay = 1000;
+    const axes = ["X", "Y", "Z"];
+    function renderAxes(id, values, unit) {
+      $(id).innerHTML = values.map((value, i) =>
+        `<div class="axis"><span>${axes[i]}</span><b>${Number(value).toFixed(3)} ${unit}</b></div>`
+      ).join("");
+    }
+    function clearSensors(message) {
+      cells.forEach((cell) => { cell.className = "cell invalid"; cell.textContent = "?"; });
+      ["occupied", "free", "invalid", "percentage", "nearest", "frame", "imuSeq"].forEach((id) => $(id).textContent = "—");
+      $("regions").textContent = "LEFT — · CENTER — · RIGHT —";
+      $("accel").textContent = "—";
+      $("gyro").textContent = "—";
+      $("shake").textContent = "Shake/dizziness: —";
+      $("tofMessage").textContent = message;
+      $("imuMessage").textContent = message;
+      history.length = 0;
+    }
+    function update(message) {
+      $("robotStatus").textContent = message.status || "R2 status unavailable";
+      const wifi = message.wifi || {};
+      $("wifiStatus").textContent = `Wi-Fi: ${wifi.connected ? "connected" : "disconnected"}`;
+      $("wifiStatus").className = wifi.connected ? "connected" : "disconnected";
+      $("ipAddress").textContent = `ESP32 IP: ${wifi.ip || "unavailable"}`;
+      $("netInfo").textContent = `Wi-Fi: ${wifi.connected ? "connected" : "disconnected"} · IP: ${wifi.ip || "unavailable"}`;
+      $("monitorMode").textContent = `Monitoring mode: ${message.mode || "normal"}`;
+      $("lastReceived").textContent = `Last received: ${new Date().toLocaleTimeString()}`;
+      if (!message.sensor_data_available || !message.sensors) {
+        clearSensors(message.mode === "motion_monitoring" ?
+          "Waiting for motion sensor data…" :
+          "No sensor data – Motion Monitoring OFF");
+        return;
+      }
+      const sensors = message.sensors;
+      const tof = sensors.tof;
+      const imu = sensors.imu;
+      if (!tof) $("tofMessage").textContent = "Waiting for the next ToF frame…";
+      if (tof) {
+        tof.grid.forEach((zone, i) => {
+          const symbol = zone.state === "occupied" ? "#" : zone.state === "free" ? "." : "?";
+          cells[i].className = `cell ${zone.state}`;
+          cells[i].textContent = symbol;
+          cells[i].title = zone.valid ? `${zone.distance_mm} mm · status ${zone.target_status}` : `Invalid · status ${zone.target_status}`;
+        });
+        $("tofMessage").textContent = "Live 8×8 ToF occupancy";
+        $("occupied").textContent = tof.occupied;
+        $("free").textContent = tof.free;
+        $("invalid").textContent = tof.invalid;
+        $("percentage").textContent = tof.occupancy_percent == null ? "N/A" : `${tof.occupancy_percent.toFixed(1)}%`;
+        $("nearest").textContent = tof.nearest_mm == null ? "N/A" : `${tof.nearest_mm} mm`;
+        $("frame").textContent = tof.frame;
+        $("regions").textContent = `LEFT ${tof.regions.left} · CENTER ${tof.regions.center} · RIGHT ${tof.regions.right}`;
+      }
+      if (imu) {
+        renderAxes("accel", imu.accel_g, "g");
+        renderAxes("gyro", imu.gyro_dps, "°/s");
+        $("imuMessage").textContent = "Live BMI323 readings";
+        $("shake").textContent = `Shake/dizziness: ${imu.dizzy ? "detected" : "not detected"}`;
+        $("imuSeq").textContent = `Sample: ${imu.sequence}`;
+        history.push({ time: Date.now(), values: imu.accel_g });
+        while (history.length && Date.now() - history[0].time > 10000) history.shift();
+      }
+    }
+    function connect() {
+      const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+      socket = new WebSocket(`${scheme}//${location.host}/ws`);
+      socket.onopen = () => {
+        reconnectDelay = 1000;
+        $("wsStatus").textContent = "WebSocket connected";
+        $("wsStatus").className = "pill connected";
+      };
+      socket.onmessage = (event) => {
+        try { update(JSON.parse(event.data)); } catch (error) { console.error("Invalid R2 update", error); }
+      };
+      socket.onclose = () => {
+        $("wsStatus").textContent = "WebSocket disconnected";
+        $("wsStatus").className = "pill disconnected";
+        setTimeout(connect, reconnectDelay);
+        reconnectDelay = Math.min(reconnectDelay * 2, 10000);
+      };
+      socket.onerror = () => socket.close();
+    }
+    function drawChart() {
+      const canvas = $("chart");
+      const context = canvas.getContext("2d");
+      const width = canvas.width;
+      const height = canvas.height;
+      context.clearRect(0, 0, width, height);
+      context.strokeStyle = "#344250";
+      context.lineWidth = 1;
+      for (let i = 1; i < 4; i++) {
+        context.beginPath(); context.moveTo(0, height * i / 4); context.lineTo(width, height * i / 4); context.stroke();
+      }
+      const colors = ["#55c5ff", "#76dfa2", "#ffba67"];
+      const now = Date.now();
+      colors.forEach((color, axis) => {
+        context.strokeStyle = color;
+        context.lineWidth = 2;
+        context.beginPath();
+        history.forEach((sample, index) => {
+          const x = width * Math.max(0, 1 - (now - sample.time) / 10000);
+          const y = height / 2 - Math.max(-4, Math.min(4, Number(sample.values[axis]))) * (height / 9);
+          if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
+        });
+        context.stroke();
+      });
+      requestAnimationFrame(drawChart);
+    }
+    connect();
+    drawChart();
+  </script>
+</body>
+</html>

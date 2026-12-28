@@ -30,6 +30,7 @@ esp_err_t voice_recognition_process_samples(const int32_t *samples,
  */
 esp_err_t voice_recognition_prepare_multinet(void);
 esp_err_t voice_recognition_set_multinet_enabled(bool enabled);
+esp_err_t voice_recognition_release_multinet(void);
 
 /*
  * Receive a WakeNet event. Returns ESP_ERR_TIMEOUT when no event is available.

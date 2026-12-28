@@ -39,7 +39,9 @@ static const local_ai_command_t s_commands[] = {
     {9, "BE SURPRISED"},
     {10, "GO TO SLEEP"},
     {11, "WAKE UP"},
-    {12, "ENJOY"}
+    {12, "ENJOY"},
+    {13, "MOTION MODE ON"},
+    {14, "MOTION MODE OFF"}
 };
 
 static const esp_mn_iface_t *s_multinet;
