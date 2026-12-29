@@ -20,9 +20,10 @@ pinned through the Component Manager manifest and lockfile.
 
 The final wake phrase "Hey R2" is not in the current built-in model and has
 not been replaced or implemented. The existing MultiNet vocabulary remains
-available only in active mode. Obstacle awareness reports measurements and
-does not control motors. Audio output and camera communication are not
-integrated into this application.
+available only in active mode. Obstacle detection and spatial analysis run in
+Motion Mode and do not control motors. Sensor measurements are sent to the web
+dashboard, not printed as routine terminal readings. Audio output and camera
+communication are not integrated into this application.
 
 ## Hardware connections
 
