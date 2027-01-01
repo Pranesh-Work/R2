@@ -29,6 +29,7 @@
 #define DIZZY_DURATION_MS              3500U
 #define DIZZY_COOLDOWN_MS              2000U
 #define NORMAL_BLINK_DURATION_MS      15000U
+#define NORMAL_MODE_SETTLE_MS           500U
 #define SPEED_BLINK_DURATION_MS       10000U
 #define MAIN_LOOP_DELAY_MS               20U
 #define AUDIO_INPUT_READ_SAMPLES        512U
@@ -745,25 +746,20 @@ static void peripheral_manager_task(void *parameter)
 static void begin_activation(TickType_t now,
                              r2_display_state_t *display_state,
                              bool *speed_mode_active,
-                             TickType_t *standard_mode_started_tick)
+                             TickType_t *standard_mode_started_tick,
+                             TickType_t *activation_notify_tick,
+                             bool *activation_notify_pending)
 {
-    ESP_LOGI("R2_STATE", "Transitioning to ACTIVE MODE");
+    ESP_LOGI("R2_STATE", "Restoring NORMAL MODE emotion");
     ESP_ERROR_CHECK(display_set_power(true));
     *display_state = DISPLAY_NORMAL;
     enter_standard_mode(now,
                         speed_mode_active,
                         standard_mode_started_tick);
     s_operating_state = R2_STATE_ACTIVATING;
-
-    if (s_peripheral_manager_task == NULL ||
-        xTaskNotify(s_peripheral_manager_task,
-                    PERIPHERAL_ACTIVATE_NOTIFICATION,
-                    eSetBits) != pdPASS) {
-        ESP_LOGE("R2_STATE", "Failed to notify peripheral activation manager");
-        s_operating_state = R2_STATE_STANDBY;
-        ESP_ERROR_CHECK(display_set_power(false));
-        *display_state = DISPLAY_OFF;
-    }
+    *activation_notify_tick =
+        now + pdMS_TO_TICKS(NORMAL_MODE_SETTLE_MS);
+    *activation_notify_pending = true;
 }
 
 static r2_dashboard_status_t dashboard_status_for_state(
@@ -914,6 +910,8 @@ void app_main(void)
     TickType_t last_display_error_tick = 0;
     TickType_t display_retry_started_tick = 0;
     TickType_t motion_shutdown_retry_tick = 0;
+    TickType_t activation_notify_tick = 0;
+    bool activation_notify_pending = false;
     bool display_retry_pending = false;
 
     ESP_LOGI("R2_STATE", "Booting in STANDBY MODE");
@@ -975,6 +973,24 @@ void app_main(void)
         r2_mode_request_t mode_request = R2_MODE_REQUEST_NONE;
         now = xTaskGetTickCount();
 
+        if (activation_notify_pending &&
+            (TickType_t)(now - activation_notify_tick) <
+                (TickType_t)(portMAX_DELAY / 2U)) {
+            activation_notify_pending = false;
+            ESP_LOGI("R2_STATE",
+                     "Starting touch and MultiNet after NORMAL MODE");
+            if (s_peripheral_manager_task == NULL ||
+                xTaskNotify(s_peripheral_manager_task,
+                            PERIPHERAL_ACTIVATE_NOTIFICATION,
+                            eSetBits) != pdPASS) {
+                ESP_LOGE("R2_STATE",
+                         "Failed to notify peripheral activation manager");
+                s_operating_state = R2_STATE_STANDBY;
+                ESP_ERROR_CHECK(display_set_power(false));
+                display_state = DISPLAY_OFF;
+            }
+        }
+
         const bool wake_detected = handle_wake_events();
         if (wake_detected) {
             ESP_LOGI("R2_STATE", "WakeNet detected wake word");
@@ -984,7 +1000,9 @@ void app_main(void)
                 begin_activation(now,
                                  &display_state,
                                  &speed_mode_active,
-                                 &standard_mode_started_tick);
+                                 &standard_mode_started_tick,
+                                 &activation_notify_tick,
+                                 &activation_notify_pending);
             } else if (s_operating_state == R2_STATE_DEACTIVATING) {
                 wake_after_deactivation = true;
                 if (display_state == DISPLAY_SLEEP_ANIMATION ||
@@ -1107,7 +1125,9 @@ void app_main(void)
             begin_activation(now,
                              &display_state,
                              &speed_mode_active,
-                             &standard_mode_started_tick);
+                             &standard_mode_started_tick,
+                             &activation_notify_tick,
+                             &activation_notify_pending);
         }
 
         const bool display_command_handled = handle_command_events(
